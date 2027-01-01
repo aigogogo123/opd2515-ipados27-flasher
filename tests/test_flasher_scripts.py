@@ -302,6 +302,29 @@ class TestPreflightCheck(unittest.TestCase):
         self.assertEqual(rep["storage"]["sku"], "256GB")
         self.assertEqual(rep["partitions"]["headroom"]["target_data_gib"], 128)
 
+    def test_detects_256gb_existing_p17_keeps_128g_default(self):
+        lun0_256 = int(235.9 * GIB)
+        # Real 256GB layout after setup: p16 is already carved down to 149.5 GiB
+        # and p17 sits in the tail. Preflight must not reserve the 512 MiB twice.
+        fake = self._mock_adb_for_device(
+            lun0_bytes=lun0_256, p16_gib=149.5, p17_guid=preflight.ALLOWED_P17_GUID
+        )
+        with mock.patch.object(subprocess, "run", side_effect=fake):
+            code, rep = preflight.run_preflight()
+        self.assertEqual(code, preflight.EXIT_OK)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["storage"]["sku"], "256GB")
+        headroom = rep["partitions"]["headroom"]
+        self.assertEqual(headroom["target_data_gib"], 128)
+        self.assertEqual(headroom["shrink_needed_bytes"], 0)
+        self.assertGreater(headroom["headroom_above_floor_mib"], 500.0)
+
+    def test_pick_data_gib_reserves_p17_only_when_absent(self):
+        p16 = int(149.5 * GIB)
+        self.assertEqual(preflight.pick_data_gib("256GB", p16, None, p17_present=False), 96)
+        self.assertEqual(preflight.pick_data_gib("256GB", p16, None, p17_present=True), 128)
+        self.assertEqual(preflight.pick_data_gib("256GB", p16, 128, p17_present=False), 128)
+
     def test_detects_256gb_sku_balanced_118g_p16(self):
         lun0_256 = int(235.9 * GIB)
         fake = self._mock_adb_for_device(lun0_bytes=lun0_256, p16_gib=118)

@@ -75,15 +75,27 @@ def detect_storage_sku(lun0_bytes: int) -> dict[str, Any]:
     }
 
 
-def pick_data_gib(sku: str, p16_bytes: int, explicit_data_gib: int | None) -> int:
-    """Choose the target SHNGDATA GiB size based on explicit flag or SKU/p16."""
+def pick_data_gib(
+    sku: str,
+    p16_bytes: int,
+    explicit_data_gib: int | None,
+    p17_present: bool = False,
+) -> int:
+    """Choose the target SHNGDATA GiB size based on explicit flag or SKU/p16.
+
+    When p17 already exists, its 512 MiB was carved out of p16 by an earlier
+    setup run (headroom in run_preflight() already uses shrink_needed=0 on that
+    path). Reserving it a second time makes a 256GB dual-boot install with a
+    149.5 GiB p16 silently downgrade the default from 128 to 96 GiB.
+    """
     if explicit_data_gib is not None:
         return explicit_data_gib
     if sku == "512GB":
         return 306
     if sku == "256GB":
+        reserve = 0 if p17_present else P17_SIZE_BYTES
         for candidate in (128, 96, 64):
-            if p16_bytes - P17_SIZE_BYTES >= min_unixnu_bytes(candidate):
+            if p16_bytes - reserve >= min_unixnu_bytes(candidate):
                 return candidate
         return 128
     return 128
@@ -372,7 +384,7 @@ def run_preflight(
             f"REFUSED: Partition p16 'unixnu' not found on /dev/block/sda (got: {p16_info}).",
         )
     else:
-        target_data_gib = pick_data_gib(sku_info["sku"], p16_info["size_bytes"], data_gib)
+        target_data_gib = pick_data_gib(sku_info["sku"], p16_info["size_bytes"], data_gib, p17_present=p17_info is not None)
         floor_bytes = min_unixnu_bytes(target_data_gib)
         shrink_needed = 0 if p17_info is not None else P17_SIZE_BYTES
         remaining_bytes = p16_info["size_bytes"] - shrink_needed
