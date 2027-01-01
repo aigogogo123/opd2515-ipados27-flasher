@@ -2320,6 +2320,57 @@ class TestApplyBuild50Patches(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertTrue(any("SHA-256 mismatch" in e for e in res["errors"]))
 
+    def _verify_manifest_cli(self, manifest, expected_rc):
+        proc = subprocess.run(
+            [sys.executable, apply_b50.__file__, "--manifest", str(manifest), "--verify-only", "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, expected_rc, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["ok"], expected_rc == 0)
+        return report["errors"]
+
+    def test_manifest_cli_exit_codes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._verify_manifest_cli(root / "missing.json", 2)
+            for name in ("ordinary", "not found"):
+                with self.subTest(directory=name):
+                    path = root / name / "bad.json"
+                    path.parent.mkdir()
+                    path.write_text("{", encoding="utf-8")
+                    self.assertIn("Invalid JSON", self._verify_manifest_cli(path, 3)[0])
+
+            _, manifest, patches = self._make_temp_patchset(root)
+            self.assertEqual(self._verify_manifest_cli(manifest, 0), [])
+            (patches / "sub.patch").unlink()
+            self.assertIn("sub.patch", self._verify_manifest_cli(manifest, 2)[0])
+
+    def test_manifest_cli_field_types(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, manifest, _ = self._make_temp_patchset(Path(td))
+            original = manifest.read_text(encoding="utf-8")
+            for key, value in (
+                ("schema_version", True), ("schema_version", 1.0),
+                ("id", None), ("patch", []), ("upstream_url", {}),
+                ("base_commit", int("1" * 40)), ("base_commit", "a" * 40 + "\n"),
+                ("target_relpath", False), ("sha256", int("1" * 64)),
+            ):
+                with self.subTest(key=key, value=value):
+                    doc = json.loads(original)
+                    target = doc if key == "schema_version" else doc["patches"][1]
+                    target[key] = value
+                    manifest.write_text(json.dumps(doc), encoding="utf-8")
+                    errors = self._verify_manifest_cli(manifest, 3)
+                    self.assertIn(key, errors[0])
+                    if key != "schema_version":
+                        self.assertIn("patches[1]", errors[0])
+
+            doc = json.loads(original)
+            del doc["patches"][1]["id"]
+            manifest.write_text(json.dumps(doc), encoding="utf-8")
+            self.assertIn("missing key 'id'", self._verify_manifest_cli(manifest, 3)[0])
+
     def test_verify_only_rejects_invalid_patch_byte_counts(self):
         with tempfile.TemporaryDirectory() as td:
             _, mpath, _ = self._make_temp_patchset(Path(td))
