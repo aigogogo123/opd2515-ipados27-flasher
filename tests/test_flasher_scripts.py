@@ -2320,6 +2320,21 @@ class TestApplyBuild50Patches(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertTrue(any("SHA-256 mismatch" in e for e in res["errors"]))
 
+    def test_verify_only_rejects_invalid_patch_byte_counts(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, mpath, _ = self._make_temp_patchset(Path(td))
+            doc = json.loads(mpath.read_text(encoding="utf-8"))
+            entry = doc["patches"][1]
+            size = entry["bytes"]
+            for value in (None, True, False, -1, str(size), size + 0.5, [], {}):
+                with self.subTest(value=value):
+                    entry["bytes"] = value
+                    mpath.write_text(json.dumps(doc), encoding="utf-8")
+                    rc, res = self._run_main_json(["--manifest", str(mpath), "--verify-only", "--json"])
+                    self.assertEqual(rc, apply_b50.EXIT_SAFETY, res)
+                    self.assertFalse(res["ok"])
+                    self.assertTrue(any("patches[1]" in e and "bytes" in e for e in res["errors"]))
+
     def test_rejects_binary_patch_hunk(self):
         with tempfile.TemporaryDirectory() as td:
             _, mpath, pdir = self._make_temp_patchset(Path(td))

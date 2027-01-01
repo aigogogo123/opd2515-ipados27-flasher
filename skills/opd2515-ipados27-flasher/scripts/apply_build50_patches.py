@@ -104,6 +104,10 @@ def load_manifest(manifest_path: Path) -> Tuple[Optional[Dict[str, Any]], List[s
         for key in required_keys:
             if key not in entry:
                 errors.append(f"Manifest patches[{idx}] missing key {key!r}")
+        if "bytes" in entry:
+            size = entry["bytes"]
+            if type(size) is not int or size < 0:  # JSON booleans are not byte counts.
+                errors.append(f"Manifest patches[{idx}] 'bytes' must be a non-negative integer")
         sha = str(entry.get("sha256", "")).lower()
         if not SHA256_RE.match(sha):
             errors.append(f"Manifest patches[{idx}] invalid sha256: {sha!r}")
@@ -127,7 +131,7 @@ def verify_patches(
         pname = str(entry["patch"])
         pfile = patch_dir / pname
         expected_sha = str(entry["sha256"]).lower()
-        expected_bytes = int(entry["bytes"])
+        expected_bytes = entry["bytes"]
         rec: Dict[str, Any] = {
             "id": pid,
             "patch": pname,
