@@ -1,0 +1,8 @@
+基线：patches/build72/（unixnu + apple-auth-store）
+新增行	删除行	相对路径
+7	4	kits/AppleAuthStore/compat/AppleAuthStoreCompat.mm
+256	4	scripts/music-bridge/MusicBridge.mm
+3	0	scripts/music-bridge/MusicFairPlayController.hpp
+184	23	scripts/music-bridge/MusicFairPlayController.mm
+
+共 4 个文件，新增 450 行，删除 31 行，补丁共 674 行。

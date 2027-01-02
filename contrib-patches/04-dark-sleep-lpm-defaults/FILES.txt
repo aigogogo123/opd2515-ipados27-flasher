@@ -1,0 +1,14 @@
+基线：patches/build72/（opd2515-release）
+新增行	删除行	相对路径
+1	1	board/opd2515/package/Opd2515Bluetooth.c
+13	0	board/opd2515/package/Opd2515HwMon.cpp
+79	0	board/opd2515/package/Opd2515Lpm.cpp
+4	0	board/opd2515/package/Opd2515Lpm.h
+12	1	board/opd2515/package/Opd2515LpmProto.h
+1	1	board/opd2515/package/Opd2515Rproc.cpp
+14	4	board/opd2515/package/Opd2515ThermalPower.cpp
+1	1	board/opd2515/package/Opd2515Usb.cpp
+13	1	board/opd2515/package/Opd2515Wifi.cpp
+16	1	tests/lpm_host_test.cpp
+
+共 10 个文件，新增 154 行，删除 10 行，补丁共 342 行。

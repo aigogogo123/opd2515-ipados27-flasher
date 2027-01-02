@@ -1,0 +1,901 @@
+diff --git a/board/opd2515/patches/xnu-ipados27/0066-opd2515-ipados27-storage-volrole-and-space.patch b/board/opd2515/patches/xnu-ipados27/0066-opd2515-ipados27-storage-volrole-and-space.patch
+index d43b1ce..ec2cae2 100644
+--- a/board/opd2515/patches/xnu-ipados27/0066-opd2515-ipados27-storage-volrole-and-space.patch
++++ b/board/opd2515/patches/xnu-ipados27/0066-opd2515-ipados27-storage-volrole-and-space.patch
+@@ -32,6 +32,21 @@ metadata or internal apfs.kext state:
+      (MobileGestalt TotalSystemCapacity) untouched, restoring native
+      single-container semantics for STStorageDiskMonitor.
+ 
++3. spaceattributiond compatibility for bindfs mounts and cross-container
++   diskCapacity (!XNU_TARGET_OS_OSX only):
++   - In bindfs_vfs_getattr (bsd/miscfs/bindfs/bind_vfsops.c), support f_quota
++     and f_reserved (returning 0) so getattrlist(ATTR_VOL_RESERVED_SIZE) on
++     /private/preboot succeeds and SAVolumeSizer reports real systemVolumeSize.
++   - In fsctl_internal (bsd/vfs/vfs_syscalls.c), when VNOP_IOCTL returns
++     ENOTSUP for APFSIOC_DIR_STATS_OP_EXT (0xc1104a71) on a bindfs vnode,
++     resolve the backing APFS vnode via bindfs_getbackingvnode() and forward
++     VNOP_IOCTL to it (without altering bindfs_vnodeop_entries) so
++     spaceattributiond's dir-stats scan succeeds on /Applications (*.app).
++   - In bsd/vfs/vfs_subr.c + iokit/Kernel/IOUserClient.cpp, mirror the paired
++     Data volume's byte capacity onto whole-disk IOMedia "Size" specifically for
++     spaceattributiond so +[SASupport getDiskCapacity] reports the real 328 GB
++     capacity instead of the 9.61 GB rootfs window.
++
+ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+ --- a/bsd/kern/kern_exec.c
+ +++ b/bsd/kern/kern_exec.c
+@@ -53,17 +68,18 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+ --- a/bsd/vfs/vfs_attrlist.c
+ +++ b/bsd/vfs/vfs_attrlist.c
+-@@ -238,6 +238,9 @@ attrlist_pack_variable(struct _attrlist_buf *ab, const void *source, ssize_t cou
++@@ -238,6 +238,10 @@ attrlist_pack_variable(struct _attrlist_buf *ab, const void *source, ssize_t cou
+  #if !XNU_TARGET_OS_OSX
+  extern mount_t native_union_identity(mount_t mp);
+  extern bool native_union_is_rootfs(mount_t mp);
+++extern bool native_union_is_data_vol(mount_t mp);
+ +extern void native_union_apply_data_space(mount_t mp, vfs_context_t ctx, bool allow_refresh,
+ +    uint32_t bsize, uint64_t *blocks, uint64_t *bfree, uint64_t *bavail,
+ +    uint64_t *files, uint64_t *ffree);
+  #endif
+  
+  /*
+-@@ -1529,6 +1532,22 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
++@@ -1529,6 +1533,22 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+  
+  	/* volume attributes **************************************************/
+  
+@@ -86,14 +102,29 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+  	if (alp->volattr & ATTR_VOL_FSTYPE) {
+  		ATTR_PACK_CAST(&ab, uint32_t, vfs_typenum(mnt));
+  		ab.actual.volattr |= ATTR_VOL_FSTYPE;
++@@ -1623,6 +1643,13 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
++ 		vs.f_capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_USERACCESS;
++ 		vs.f_capabilities.valid[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_USERACCESS;
++ 
+++#if !XNU_TARGET_OS_OSX
+++		if (native_union_is_data_vol(mnt)) {
+++			vs.f_capabilities.capabilities[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_CLONE_MAPPING;
+++			vs.f_capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_CLONE_MAPPING;
+++		}
+++#endif
+++
++ 		ATTR_PACK(&ab, vs.f_capabilities);
++ 		ab.actual.volattr |= ATTR_VOL_CAPABILITIES;
++ 	}
+ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+ --- a/bsd/vfs/vfs_subr.c
+ +++ b/bsd/vfs/vfs_subr.c
+-@@ -13538,6 +13538,13 @@ vnode_isappendonly(vnode_t vp)
++@@ -13538,6 +13538,14 @@ vnode_isappendonly(vnode_t vp)
+   */
+  mount_t native_union_identity(mount_t mp);
+  bool native_union_is_rootfs(mount_t mp);
+ +bool native_union_is_data_vol(mount_t mp);
+++uint64_t native_union_data_vol_bytes(void);
+ +void native_union_apply_data_space(mount_t mp, vfs_context_t ctx, bool allow_refresh,
+ +    uint32_t bsize, uint64_t *blocks, uint64_t *bfree, uint64_t *bavail,
+ +    uint64_t *files, uint64_t *ffree);
+@@ -103,7 +134,7 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+  mount_t
+  native_union_identity(mount_t mp)
+  {
+-@@ -13558,4 +13565,91 @@ native_union_is_rootfs(mount_t mp)
++@@ -13558,4 +13565,114 @@ native_union_is_rootfs(mount_t mp)
+  	    mp->mnt_vnodecovered->v_mount != NULL &&
+  	    (mp->mnt_vnodecovered->v_mount->mnt_flag & MNT_ROOTFS);
+  }
+@@ -116,6 +147,29 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+ +	    mp->mnt_vfsstat.f_fsid.val[0] == data_fsid;
+ +}
+ +
+++uint64_t
+++native_union_data_vol_bytes(void)
+++{
+++	int data_fsid = native_owner_data_volfsid;
+++	if (data_fsid == 0) {
+++		return 0;
+++	}
+++	mount_t data_mp = mount_lookupby_volfsid(data_fsid, 1);
+++	if (data_mp == NULL) {
+++		return 0;
+++	}
+++	uint64_t bytes = 0;
+++	if ((data_mp->mnt_lflag & (MNT_LDEAD | MNT_LUNMOUNT)) == 0) {
+++		const struct vfsstatfs *ds = &data_mp->mnt_vfsstat;
+++		if (ds->f_bsize != 0 && ds->f_blocks != 0) {
+++			__uint128_t prod = (__uint128_t)ds->f_blocks * (__uint128_t)ds->f_bsize;
+++			bytes = (prod > UINT64_MAX) ? UINT64_MAX : (uint64_t)prod;
+++		}
+++	}
+++	vfs_unbusy(data_mp);
+++	return bytes;
+++}
+++
+ +static uint64_t
+ +native_union_scale_blocks(uint64_t count, uint32_t src_bsize, uint32_t dst_bsize)
+ +{
+@@ -198,13 +252,16 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+ --- a/bsd/vfs/vfs_syscalls.c
+ +++ b/bsd/vfs/vfs_syscalls.c
+-@@ -177,6 +177,16 @@
++@@ -177,6 +177,19 @@
+  #define APFSIOC_REVERT_TO_SNAPSHOT  _IOW('J', 1, u_int64_t)
+  #endif
+  
+ +#ifndef APFSIOC_GET_VOLUME_ROLE
+ +#define APFSIOC_GET_VOLUME_ROLE     _IOR('J', 108, uint16_t)
+ +#endif
+++#ifndef APFSIOC_DIR_STATS_OP_EXT
+++#define APFSIOC_DIR_STATS_OP_EXT    0xc1104a71UL
+++#endif
+ +#ifndef APFS_VOL_ROLE_SYSTEM
+ +#define APFS_VOL_ROLE_SYSTEM        0x0001
+ +#endif
+@@ -295,7 +352,24 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+  		error = copyout(&sfs, fstp->sfsp, sizeof(sfs));
+  		if (error) {
+  			fstp->error = error;
+-@@ -13816,6 +13858,26 @@ fsctl_internal(proc_t p, vnode_t *arg_vp, u_long cmd, user_addr_t udata, u_long
++@@ -13811,13 +13856,43 @@ fsctl_internal(proc_t p, vnode_t *arg_vp, u_long cmd, user_addr_t udata, u_long
++ 		/* Invoke the filesystem-specific code */
++ 		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
+++#if !XNU_TARGET_OS_OSX
+++		if (error == ENOTSUP && cmd == APFSIOC_DIR_STATS_OP_EXT) {
+++			extern int bindfs_getbackingvnode(vnode_t in_vp, vnode_t *out_vpp);
+++			vnode_t lvp = NULLVP;
+++			if (bindfs_getbackingvnode(vp, &lvp) == 0 && lvp != NULLVP) {
+++				error = VNOP_IOCTL(lvp, cmd, data, (int)options, ctx);
+++				vnode_put(lvp);
+++			}
+++		}
+++#endif
++ 	}
++ 	} /* end switch stmt */
++ 
++ 	/*
++ 	 * if no errors, copy any data to user. Size was
+  	 * already set and checked above.
+  	 */
+  	if (error == 0 && (cmd & IOC_OUT) && size) {
+@@ -431,3 +505,103 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+  		sfs.f_fsid = sfsp->f_fsid;
+  		sfs.f_owner = sfsp->f_owner;
+  		vfs_getfstypename(mp, sfs.f_fstypename, MFSNAMELEN);
++diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
++--- a/bsd/miscfs/bindfs/bind_vfsops.c
+++++ b/bsd/miscfs/bindfs/bind_vfsops.c
++@@ -525,6 +525,16 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
++ 		VFSATTR_RETURN(vfap, f_fssubtype, 0);
++ 	}
++ 
+++#if !XNU_TARGET_OS_OSX
+++	if (VFSATTR_IS_ACTIVE(vfap, f_quota)) {
+++		VFSATTR_RETURN(vfap, f_quota, 0);
+++	}
+++
+++	if (VFSATTR_IS_ACTIVE(vfap, f_reserved)) {
+++		VFSATTR_RETURN(vfap, f_reserved, 0);
+++	}
+++#endif
+++
++ 	if (VFSATTR_IS_ACTIVE(vfap, f_capabilities)) {
++ 		memcpy(&vfap->f_capabilities, &capabilities, sizeof(vol_capabilities_attr_t));
++ 
++diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
++--- a/iokit/Kernel/IOUserClient.cpp
+++++ b/iokit/Kernel/IOUserClient.cpp
++@@ -3651,6 +3651,51 @@ is_io_registry_entry_get_registry_entry_id(
++ }
++ 
++ 
+++#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
+++extern "C" uint64_t native_union_data_vol_bytes(void);
+++
+++static OSObject *
+++native_spaceattr_copy_media_size(IORegistryEntry *entry, const char *name)
+++{
+++	if (!entry || !name || name[0] != 'S' || strcmp(name, "Size") != 0) {
+++		return NULL;
+++	}
+++	proc_t p = current_proc();
+++	if (!p) {
+++		return NULL;
+++	}
+++	const char *pname = proc_best_name(p);
+++	if (!pname || strcmp(pname, "spaceattributiond") != 0) {
+++		return NULL;
+++	}
+++	if (!entry->metaCast("IOMedia")) {
+++		return NULL;
+++	}
+++	OSObject *wholeObj = entry->copyProperty("Whole");
+++	bool isWhole = (wholeObj == kOSBooleanTrue);
+++	if (wholeObj) {
+++		wholeObj->release();
+++	}
+++	if (!isWhole) {
+++		return NULL;
+++	}
+++	uint64_t dataBytes = native_union_data_vol_bytes();
+++	if (dataBytes == 0) {
+++		return NULL;
+++	}
+++	OSObject *origObj = entry->copyProperty("Size");
+++	OSNumber *origNum = OSDynamicCast(OSNumber, origObj);
+++	uint64_t origBytes = (origNum != NULL) ? origNum->unsigned64BitValue() : 0;
+++	if (origObj) {
+++		origObj->release();
+++	}
+++	if (origBytes == 0 || origBytes >= dataBytes) {
+++		return NULL;
+++	}
+++	return OSNumber::withNumber(dataBytes, 64);
+++}
+++#endif /* !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX */
+++
++ static OSObject *
++ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
++ {
++@@ -3658,6 +3700,13 @@ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
++ 	OSObject     * compatProperties;
++ 	OSDictionary * props;
++ 
+++#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
+++	obj = native_spaceattr_copy_media_size(regEntry, name);
+++	if (obj) {
+++		return obj;
+++	}
+++#endif
+++
++ 	obj = regEntry->copyProperty(name);
++ 	if (obj) {
++ 		return obj;
++@@ -3815,6 +3864,10 @@ is_io_registry_entry_get_property_recursively(
++ 	}
++ #endif
++ 
+++#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
+++	obj = native_spaceattr_copy_media_size(entry, property_name);
+++	if (!obj)
+++#endif
++ 	obj = entry->copyProperty( property_name,
++ 	    IORegistryEntry::getPlane( plane ), options );
++ 	if (!obj) {
+diff --git a/board/opd2515/patches/xnu-ipados27/0067-opd2515-ipados27-storage-compat-inject.patch b/board/opd2515/patches/xnu-ipados27/0067-opd2515-ipados27-storage-compat-inject.patch
+new file mode 100644
+index 0000000..741fea2
+--- /dev/null
++++ b/board/opd2515/patches/xnu-ipados27/0067-opd2515-ipados27-storage-compat-inject.patch
+@@ -0,0 +1,88 @@
++OPD2515 iPadOS 27 (24A446) spaceattributiond StorageCompat injection:
++- Enabled by default on iPadOS 27 (override with boot-arg storage-compat=0 so
++  unixnu.toml stays unchanged and strictly < 1020 bytes).
++- Injects /usr/lib/libopd2515_storage_compat.dylib into spaceattributiond via
++  exec_extract_strings() (only when the dylib is staged on disk) and grants
++  AMFI syscall 90 policy bits (0xbfULL) to platform binary
++  com.apple.spaceattributiond.
++
++diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
++index 2222222..3333333 100644
++--- a/bsd/kern/kern_exec.c
+++++ b/bsd/kern/kern_exec.c
++@@ -7146,6 +7146,11 @@ exec_extract_strings(struct image_params *imgp)
++ 		static const char kIosSbVolArg[] __attribute__((section("__DATA_CONST,__const"))) = "sb-vol-compat";
++ 		static const char kIosSbVolLib[] __attribute__((section("__DATA_CONST,__const"))) =
++ 		    "/usr/lib/libunixnu_sb_vol_compat.dylib";
+++		static const char kIosStorageArg[] __attribute__((section("__DATA_CONST,__const"))) = "storage-compat";
+++		static const char kIosStorageDaemon[] __attribute__((section("__DATA_CONST,__const"))) =
+++		    "/System/Library/PrivateFrameworks/SpaceAttribution.framework/spaceattributiond";
+++		static const char kIosStorageLib[] __attribute__((section("__DATA_CONST,__const"))) =
+++		    "/usr/lib/libopd2515_storage_compat.dylib";
++ 		static const char *const kIosAuthNames[] = {
++ 			"mobileactivationd",
++ 			"akd",
++@@ -7214,6 +7219,7 @@ exec_extract_strings(struct image_params *imgp)
++ 		static int ios_store_enabled = -1;
++ 		static int ios_airdrop_enabled = -1;
++ 		static int ios_sb_vol_enabled = -1;
+++		static int ios_storage_enabled = -1;
++ 		const char *exec_path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++ 		const char *base = strrchr(exec_path, '/');
++ 		base = base != NULL ? base + 1 : exec_path;
++@@ -7277,6 +7283,18 @@ exec_extract_strings(struct image_params *imgp)
++ 				want_lib = kIosSbVolLib;
++ 			}
++ 		}
+++		if (want_lib == NULL && strcmp(exec_path, kIosStorageDaemon) == 0) {
+++			int enabled = __atomic_load_n(&ios_storage_enabled, __ATOMIC_RELAXED);
+++			if (enabled < 0) {
+++				int v = 1;
+++				PE_parse_boot_argn(kIosStorageArg, &v, sizeof(v));
+++				enabled = (v != 0) ? 1 : 0;
+++				__atomic_store_n(&ios_storage_enabled, enabled, __ATOMIC_RELAXED);
+++			}
+++			if (enabled != 0) {
+++				want_lib = kIosStorageLib;
+++			}
+++		}
++ #endif /* XNU_TARGET_OS_OSX */
++ 		if (want_lib != NULL &&
++ 		    !((imgp->ip_vattr->va_mode | imgp->ip_origvattr->va_mode) & (VSUID | VSGID))) {
++diff --git a/security/mac_base.c b/security/mac_base.c
++index 2222222..3333333 100644
++--- a/security/mac_base.c
+++++ b/security/mac_base.c
++@@ -1656,6 +1656,7 @@ done:
++ 		static const char kIosStoreArg[] __attribute__((section("__DATA_CONST,__const"))) = "ios-store-compat";
++ 		static const char kIosAirdropArg[] __attribute__((section("__DATA_CONST,__const"))) = "airdrop-compat";
++ 		static const char kIosSbVolArg[] __attribute__((section("__DATA_CONST,__const"))) = "sb-vol-compat";
+++		static const char kIosStorageArg[] __attribute__((section("__DATA_CONST,__const"))) = "storage-compat";
++ 		static const char *const kIosAuthCsids[] = {
++ 			"com.apple.mobileactivationd",
++ 			"com.apple.akd",
++@@ -1726,6 +1727,7 @@ done:
++ 		static int ios_store_amfi = -1;
++ 		static int ios_airdrop_amfi = -1;
++ 		static int ios_sb_vol_amfi = -1;
+++		static int ios_storage_amfi = -1;
++ 		struct cs_blob *blob = csproc_get_blob(p);
++ 		const char *csid = blob != NULL ? csblob_get_identity(blob) : NULL;
++ 		if (blob != NULL && csblob_get_platform_binary(blob) && csid != NULL) {
++@@ -1780,6 +1782,16 @@ done:
++ 				}
++ 				allow = (enabled != 0);
++ 			}
+++			if (!allow && strcmp(csid, "com.apple.spaceattributiond") == 0) {
+++				int enabled = __atomic_load_n(&ios_storage_amfi, __ATOMIC_RELAXED);
+++				if (enabled < 0) {
+++					int v = 1;
+++					PE_parse_boot_argn(kIosStorageArg, &v, sizeof(v));
+++					enabled = (v != 0) ? 1 : 0;
+++					__atomic_store_n(&ios_storage_amfi, enabled, __ATOMIC_RELAXED);
+++				}
+++				allow = (enabled != 0);
+++			}
++ #endif /* XNU_TARGET_OS_OSX */
++ 			if (allow) {
++ 				struct {
+diff --git a/board/opd2515/patches/xnu-ipados27/series b/board/opd2515/patches/xnu-ipados27/series
+index eeb8baa..1cdadf1 100644
+--- a/board/opd2515/patches/xnu-ipados27/series
++++ b/board/opd2515/patches/xnu-ipados27/series
+@@ -101,3 +101,4 @@ os:../macos-27.3-26C5035r/patches/xnu-12377/switch-memorystatus-clean-warn.patch
+ 0064-opd2515-efisp-tail-switch.patch
+ 0065-opd2515-ipados27-sb-vol-edge.patch
+ 0066-opd2515-ipados27-storage-volrole-and-space.patch
++0067-opd2515-ipados27-storage-compat-inject.patch
+diff --git a/board/opd2515/tools/storage-compat/StorageCompat.mm b/board/opd2515/tools/storage-compat/StorageCompat.mm
+new file mode 100644
+index 0000000..cba79ed
+--- /dev/null
++++ b/board/opd2515/tools/storage-compat/StorageCompat.mm
+@@ -0,0 +1,239 @@
++#import <Foundation/Foundation.h>
++#import <objc/runtime.h>
++#include <atomic>
++#include <dlfcn.h>
++#include <mach-o/dyld.h>
++#include <mach-o/getsect.h>
++#include <os/log.h>
++#include <pthread.h>
++#include <ptrauth.h>
++#include <sys/mount.h>
++#include "StorageCompatLogic.h"
++
++namespace {
++using namespace storage;
++using Reply = void (^)(uint64_t, uint64_t, NSError *);
++using Folder = id (*)(id, SEL, int, NSString *, uint64_t);
++using Compute = void (*)(id, SEL, id);
++using Volume = void (*)(id, SEL, const char *, Reply);
++Folder originalFolder;
++Compute originalCompute;
++Volume originalVolume;
++Volume originalVolumeFw;
++const mach_header_64 *execHeader;
++uintptr_t base;
++const char *execName;
++uint64_t rootID, dataID;
++thread_local Scan *current;
++pthread_mutex_t traverseMutex = PTHREAD_MUTEX_INITIALIZER;
++std::atomic_flag logged = ATOMIC_FLAG_INIT;
++
++uint64_t identity(const struct statfs &v) {
++    uint64_t result;
++    static_assert(sizeof(result) == sizeof(v.f_fsid));
++    memcpy(&result, &v.f_fsid, sizeof(result));
++    return result;
++}
++
++bool ownerLayout() {
++    struct statfs r, d;
++    if (statfs("/", &r) || statfs("/private/var", &d) ||
++        !equal(r.f_mntonname, "/") || !equal(d.f_mntonname, "/private/var") ||
++        !equal(r.f_fstypename, "apfs") || !equal(d.f_fstypename, "apfs") ||
++        !ownerDevices(r.f_mntfromname, d.f_mntfromname)) return false;
++    rootID = identity(r);
++    dataID = identity(d);
++    return rootID && dataID && rootID != dataID;
++}
++
++id folder(id obj, SEL cmd, int fd, NSString *path, uint64_t options) {
++    bool rewrote = false;
++    if (options & 4) {
++        const int saved = errno;
++        struct statfs v;
++        // 24A446 uses fd == 0 for path-only requests.
++        const char *p = fd <= 0 ? path.fileSystemRepresentation : nullptr;
++        bool known = fd > 0 ? fstatfs(fd, &v) == 0 : p && statfs(p, &v) == 0;
++        uint64_t next = rewriteDirStatsOptions(options, known &&
++            (identity(v) == dataID || identity(v) == rootID));
++        rewrote = (next != options);
++        options = next;
++        errno = saved;
++    }
++    if (rewrote) {
++        // SATraverse reuses an unsynchronized NSMutableArray queue across the 4-thread
++        // SAUtilities worker pool when falling back to directory traversal (bit 3).
++        pthread_mutex_lock(&traverseMutex);
++        id res = nil;
++        @try {
++            res = originalFolder(obj, cmd, fd, path, options);
++        } @finally {
++            pthread_mutex_unlock(&traverseMutex);
++        }
++        return res;
++    }
++    return originalFolder(obj, cmd, fd, path, options);
++}
++
++// Keep Apple's enumeration, first capacity, error propagation and OVP addition.
++void compute(id obj, SEL cmd, id completion) {
++    Scan scan{rootID, dataID};
++    Scan *previous = current;
++    current = &scan;
++    @try {
++        originalCompute(obj, cmd, completion);
++    } @finally {
++        current = previous;
++        if (scan.excluded && !logged.test_and_set())
++            os_log(OS_LOG_DEFAULT, "StorageCompat dedup retained=%u excluded=%u",
++                   scan.count + 1, scan.excluded);
++    }
++}
++
++__attribute__((noinline))
++void volumeCommon(id obj, SEL cmd, const char *path, Reply reply, uintptr_t caller, Volume orig) {
++    if (current && caller == base + 0x960c && path && reply) {
++        const int saved = errno;
++        struct statfs v;
++        bool skip = statfs(path, &v) == 0 &&
++            !shouldIncludeSystemVolumePath(path, v.f_mntonname, v.f_fstypename, identity(v), *current);
++        errno = saved;
++        if (skip) {
++            reply(0, 0, nil);
++            return;
++        }
++    }
++    orig(obj, cmd, path, reply);
++}
++
++__attribute__((noinline))
++void volume(id obj, SEL cmd, const char *path, Reply reply) {
++    // Only the direct objc_msgSend at +0x9608, even during reentrant callbacks.
++    auto caller = reinterpret_cast<uintptr_t>(
++        ptrauth_strip(__builtin_return_address(0), ptrauth_key_return_address));
++    volumeCommon(obj, cmd, path, reply, caller, originalVolume);
++}
++
++__attribute__((noinline))
++void volumeFw(id obj, SEL cmd, const char *path, Reply reply) {
++    auto caller = reinterpret_cast<uintptr_t>(
++        ptrauth_strip(__builtin_return_address(0), ptrauth_key_return_address));
++    volumeCommon(obj, cmd, path, reply, caller, originalVolumeFw);
++}
++
++Class findLocalClass(const char *targetName) {
++    if (!execHeader) return nullptr;
++    unsigned long sz = 0;
++    auto list = reinterpret_cast<const uintptr_t *>(
++        getsectiondata(execHeader, "__DATA_CONST", "__objc_classlist", &sz));
++    if (!list) return nullptr;
++    const size_t count = sz / sizeof(uintptr_t);
++    for (size_t i = 0; i < count; ++i) {
++        Class cls = (__bridge Class)reinterpret_cast<const void *>(list[i]);
++        if (cls && equal(class_getName(cls), targetName)) return cls;
++    }
++    return nullptr;
++}
++
++bool expectedImage() {
++    constexpr unsigned char uuid[] = {0x66,0x2b,0x58,0x58,0x69,0xd2,0x30,0xec,
++                                      0x80,0x9f,0x58,0x6d,0x7a,0x58,0x98,0x9a};
++    const uint32_t count = _dyld_image_count();
++    for (uint32_t idx = 0; idx < count; ++idx) {
++        auto h = reinterpret_cast<const mach_header_64 *>(_dyld_get_image_header(idx));
++        if (!h || h->magic != MH_MAGIC_64 || h->filetype != MH_EXECUTE) continue;
++        const char *name = _dyld_get_image_name(idx);
++        auto p = reinterpret_cast<const uint8_t *>(h + 1);
++        size_t left = h->sizeofcmds;
++        for (unsigned i = 0; i < h->ncmds && left >= sizeof(load_command); ++i) {
++            auto c = reinterpret_cast<const load_command *>(p);
++            if (c->cmdsize < sizeof(*c) || c->cmdsize > left || c->cmdsize % 4) break;
++            if (c->cmd == LC_UUID) {
++                if (c->cmdsize == sizeof(uuid_command) &&
++                    !memcmp(reinterpret_cast<const uuid_command *>(p)->uuid, uuid, sizeof(uuid))) {
++                    execHeader = h;
++                    base = reinterpret_cast<uintptr_t>(h);
++                    execName = name;
++                    return true;
++                }
++                os_log(OS_LOG_DEFAULT, "StorageCompat uuid mismatch idx=%u name=%{public}s",
++                       idx, name ? name : "(null)");
++                return false;
++            }
++            left -= c->cmdsize;
++            p += c->cmdsize;
++        }
++        os_log(OS_LOG_DEFAULT, "StorageCompat no LC_UUID idx=%u name=%{public}s ncmds=%u",
++               idx, name ? name : "(null)", h->ncmds);
++        return false;
++    }
++    os_log(OS_LOG_DEFAULT, "StorageCompat no MH_EXECUTE count=%u img0=%{public}s",
++           count, count ? (_dyld_get_image_name(0) ?: "(null)") : "(none)");
++    return false;
++}
++
++Method checked(Class cls, bool meta, const char *name, const char *encoding, uintptr_t offset) {
++    if (!cls) return nullptr;
++    if (execName && !equal(class_getImageName(cls), execName)) return nullptr;
++    Class target = meta ? object_getClass(cls) : cls;
++    SEL sel = sel_registerName(name);
++    Method m = class_getInstanceMethod(target, sel);
++    if (!m || !equal(method_getTypeEncoding(m), encoding) ||
++        m == class_getInstanceMethod(class_getSuperclass(target), sel)) return nullptr;
++    auto imp = ptrauth_strip(method_getImplementation(m), ptrauth_key_function_pointer);
++    Dl_info info{};
++    return reinterpret_cast<uintptr_t>(imp) == base + offset &&
++           dladdr(reinterpret_cast<const void *>(imp), &info) &&
++           reinterpret_cast<uintptr_t>(info.dli_fbase) == base ? m : nullptr;
++}
++
++const char *install() {
++    const char *mode = getenv("OPD_STORAGE_COMPAT");
++    if (equal(mode, "0")) return "disabled";
++    if (!expectedImage()) return "image mismatch";
++    if (!ownerLayout()) return "layout mismatch";
++    Method a = checked(NSClassFromString(@"SATraverse"), false,
++        "_getFolderSizeForFD:path:options:", "@36@0:8i16@20Q28", 0x23368);
++    Method b = checked(NSClassFromString(@"SAHelper"), false,
++        "computeSizeOfSystemVolume:", "v24@0:8@?16", 0x9464);
++    Class localSupport = findLocalClass("SASupport");
++    Method c = checked(localSupport ? localSupport : NSClassFromString(@"SASupport"), true,
++        "getVolSizeFromAttrList:completionHandler:", "v32@0:8r*16@?24", 0x3b84);
++    if (!a || !b || !c) {
++        os_log(OS_LOG_DEFAULT, "StorageCompat methods a=%d b=%d c=%d localSup=%d exec=%{public}s",
++               a != nullptr, b != nullptr, c != nullptr, localSupport != nullptr,
++               execName ? execName : "(null)");
++        return "method mismatch";
++    }
++    originalFolder = reinterpret_cast<Folder>(method_getImplementation(a));
++    originalCompute = reinterpret_cast<Compute>(method_getImplementation(b));
++    originalVolume = reinterpret_cast<Volume>(method_getImplementation(c));
++    if (!equal(mode, "B")) method_setImplementation(a, reinterpret_cast<IMP>(folder));
++    if (!equal(mode, "A")) {
++        method_setImplementation(c, reinterpret_cast<IMP>(volume));
++        Class fwSupport = NSClassFromString(@"SASupport");
++        if (fwSupport && fwSupport != localSupport) {
++            Method cFw = class_getClassMethod(
++                fwSupport, sel_registerName("getVolSizeFromAttrList:completionHandler:"));
++            if (cFw && equal(method_getTypeEncoding(cFw), "v32@0:8r*16@?24")) {
++                originalVolumeFw = reinterpret_cast<Volume>(method_getImplementation(cFw));
++                method_setImplementation(cFw, reinterpret_cast<IMP>(volumeFw));
++            }
++        }
++        method_setImplementation(b, reinterpret_cast<IMP>(compute));
++    }
++    return equal(mode, "A") ? "A" : equal(mode, "B") ? "B" : "A+B";
++}
++}
++
++@interface OPD2515StorageBootstrap : NSObject
++@end
++@implementation OPD2515StorageBootstrap
+++ (void)load {
++    if (!equal(getprogname(), "spaceattributiond")) return;
++    @autoreleasepool {
++        const char *status = install();
++        os_log(OS_LOG_DEFAULT, "StorageCompat %{public}s", status);
++    }
++}
++@end
+diff --git a/board/opd2515/tools/storage-compat/StorageCompatLogic.h b/board/opd2515/tools/storage-compat/StorageCompatLogic.h
+new file mode 100644
+index 0000000..50bbc85
+--- /dev/null
++++ b/board/opd2515/tools/storage-compat/StorageCompatLogic.h
+@@ -0,0 +1,53 @@
++#pragma once
++#include <stdint.h>
++#include <string.h>
++
++namespace storage {
++inline uint64_t rewriteDirStatsOptions(uint64_t options, bool isOwnerLayout) {
++    return isOwnerLayout && (options & 4) ? (options & ~4ULL) | 8ULL : options;
++}
++
++inline bool equal(const char *a, const char *b) {
++    return a && b && strcmp(a, b) == 0;
++}
++
++// Build 73, patch 0066: union root or backing root, persistent Data.
++inline bool ownerDevices(const char *root, const char *data) {
++    return (equal(root, "/dev/disk3s1") || equal(root, "/dev/disk6s1")) &&
++           equal(data, "/dev/disk1s1");
++}
++
++struct Scan {
++    uint64_t root, data;
++    uint64_t seen[3] = {};
++    unsigned count = 0, excluded = 0;
++    bool started = false;
++};
++
++inline bool shouldIncludeSystemVolumePath(const char *path, const char *mntonname,
++                                          const char *fstypename, uint64_t fsid, Scan &s) {
++    if (!path || !mntonname || !*mntonname || !fstypename || !*fstypename ||
++        !fsid || !s.root || !s.data || s.root == s.data) return true;
++    if (equal(path, "/")) {
++        if (fsid != s.root || !equal(mntonname, "/")) return true;
++        if (!s.started) {
++            s.started = true;
++            return true;
++        }
++    } else {
++        if (!s.started || !(equal(path, "/private/preboot") ||
++            equal(path, "/private/var/hardware") || equal(path, "/private/xarts"))) return true;
++        if (equal(path, mntonname) && !equal(fstypename, "bindfs") &&
++            fsid != s.root && fsid != s.data) {
++            unsigned i = 0;
++            while (i < s.count && s.seen[i] != fsid) ++i;
++            if (i == s.count) {
++                if (s.count < 3) s.seen[s.count++] = fsid;
++                return true;
++            }
++        }
++    }
++    ++s.excluded;
++    return false;
++}
++} // namespace storage
+diff --git a/board/opd2515/tools/storage-compat/build.py b/board/opd2515/tools/storage-compat/build.py
+new file mode 100644
+index 0000000..e86ce9c
+--- /dev/null
++++ b/board/opd2515/tools/storage-compat/build.py
+@@ -0,0 +1,142 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""Build and 4K ad-hoc sign the OPD2515 storage compatibility dylib (ios27)."""
++from __future__ import annotations
++
++import argparse
++import hashlib
++import json
++import os
++from pathlib import Path
++import re
++import struct
++import subprocess
++
++ROOT = Path(__file__).resolve().parent
++DYLIB_NAME = "libopd2515_storage_compat.dylib"
++INSTALL_PATH = f"/usr/lib/{DYLIB_NAME}"
++SIGNING_ID = "org.unixnu.opd2515-storage-compat"
++
++
++def verify_codesign_pagesize(path: Path, expected_pagesize: int) -> str:
++    subprocess.run(["codesign", "--verify", "--strict", str(path)], check=True)
++    detail = subprocess.run(
++        ["codesign", "--display", "--verbose=4", str(path)],
++        check=True,
++        capture_output=True,
++        text=True,
++    ).stderr
++    match = re.search(r"^CDHash=([0-9a-f]{40})$", detail, re.M)
++    if not match:
++        raise SystemExit(f"signed storage compat dylib has no CDHash: {path}")
++    blob = path.read_bytes()
++    off = blob.rfind(b"\xfa\xde\x0c\x02")
++    if off < 0:
++        raise SystemExit(f"CodeDirectory header not found in {path}")
++    _, _, _, _, _, _, _, _, _, _, _, _, page_shift = struct.unpack_from(">IIIIIIIIIbbbb", blob, off)
++    page_size = 1 << page_shift
++    if page_size != expected_pagesize:
++        raise SystemExit(f"{path} signed with pageSize={page_size}, expected {expected_pagesize}")
++    return match[1]
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("output", type=Path, nargs="?", default=ROOT / "build")
++    parser.add_argument(
++        "--pagesize",
++        type=int,
++        choices=(4096, 16384),
++        default=4096,
++        help="Codesign page size in bytes (default: 4096 for OPD2515)",
++    )
++    args = parser.parse_args()
++
++    out = args.output.resolve()
++    (out / "lib").mkdir(parents=True, exist_ok=True)
++
++    sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
++    dylib = out / "lib" / DYLIB_NAME
++    dylib_tmp = out / "lib" / f".{DYLIB_NAME}.tmp.{os.getpid()}"
++    try:
++        subprocess.run(
++            [
++                "xcrun",
++                "--sdk",
++                "iphoneos",
++                "clang++",
++                "-std=c++17",
++                "-target",
++                "arm64e-apple-ios27.0",
++                "-isysroot",
++                sdk,
++                "-dynamiclib",
++                "-install_name",
++                INSTALL_PATH,
++                "-Os",
++                "-fobjc-arc",
++                "-fvisibility=hidden",
++                "-fstack-protector-strong",
++                "-Wall",
++                "-Wextra",
++                "-Werror",
++                "-Wl,-no_inits",
++                "-Wl,-fatal_warnings",
++                "-Wl,-not_for_dyld_shared_cache",
++                "-framework",
++                "Foundation",
++                "-framework",
++                "CoreFoundation",
++                str(ROOT / "StorageCompat.mm"),
++                "-o",
++                str(dylib_tmp),
++            ],
++            check=True,
++        )
++        dylib_tmp.chmod(0o755)
++        subprocess.run(
++            [
++                "codesign",
++                "--force",
++                "--sign",
++                "-",
++                "--pagesize",
++                str(args.pagesize),
++                "--digest-algorithm",
++                "sha256",
++                "--identifier",
++                SIGNING_ID,
++                str(dylib_tmp),
++            ],
++            check=True,
++        )
++        cdhash = verify_codesign_pagesize(dylib_tmp, args.pagesize)
++        dylib_sha256 = hashlib.sha256(dylib_tmp.read_bytes()).hexdigest()
++        os.replace(dylib_tmp, dylib)
++    except BaseException:
++        dylib_tmp.unlink(missing_ok=True)
++        raise
++
++    report = {
++        "built": True,
++        "target": "ios27",
++        "triple": "arm64e-apple-ios27.0",
++        "page_size": args.pagesize,
++        "cdhash": cdhash,
++        "bytes": dylib.stat().st_size,
++        "files": {
++            f"lib/{DYLIB_NAME}": dylib_sha256,
++        },
++    }
++    report_tmp = out / f".report.json.tmp.{os.getpid()}"
++    try:
++        report_tmp.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
++        os.replace(report_tmp, out / "report.json")
++    except BaseException:
++        report_tmp.unlink(missing_ok=True)
++        raise
++    print(f"Built {dylib} (pagesize={args.pagesize}, bytes={report['bytes']}, CDHash={cdhash})")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/board/opd2515/tools/storage-compat/test.sh b/board/opd2515/tools/storage-compat/test.sh
+new file mode 100644
+index 0000000..b410d08
+--- /dev/null
++++ b/board/opd2515/tools/storage-compat/test.sh
+@@ -0,0 +1,17 @@
++#!/bin/sh
++set -eu
++cd "$(dirname "$0")"
++mkdir -p build
++xcrun --sdk macosx clang++ -std=c++17 -Wall -Wextra -Werror -g -O1 \
++    -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
++    ../../../../tests/storage_compat_host_test.cpp -o build/host_test
++./build/host_test
++python3 build.py
++lib=build/lib/libopd2515_storage_compat.dylib
++file "$lib"
++lipo -archs "$lib"
++lipo -verify_arch arm64e "$lib"
++nm -u "$lib" | grep -E 'method_setImplementation|NSClassFromString|statfs|dyld_get_image_header'
++codesign -dv --verbose=4 "$lib"
++codesign --verify --strict "$lib"
++xcrun vtool -show-build "$lib"
+diff --git a/tests/storage_compat_host_test.cpp b/tests/storage_compat_host_test.cpp
+new file mode 100644
+index 0000000..09200ec
+--- /dev/null
++++ b/tests/storage_compat_host_test.cpp
+@@ -0,0 +1,52 @@
++#include "../board/opd2515/tools/storage-compat/StorageCompatLogic.h"
++#include <cassert>
++#include <cstdio>
++using namespace storage;
++
++int main() {
++    assert(rewriteDirStatsOptions(6, true) == 10);
++    assert(rewriteDirStatsOptions(0x16, true) == 0x1a);
++    for (uint64_t i = 0; i < 65536; ++i) {
++        uint64_t x = i | 0xdeadbeef00000000ULL;
++        assert(rewriteDirStatsOptions(x, false) == x);
++        auto y = rewriteDirStatsOptions(x, true);
++        assert(!(y & 4) && (y & ~12ULL) == (x & ~12ULL));
++        assert(bool(y & 8) == bool(x & 12));
++        assert(rewriteDirStatsOptions(y, true) == y);
++    }
++    assert(ownerDevices("/dev/disk3s1", "/dev/disk1s1"));
++    assert(ownerDevices("/dev/disk6s1", "/dev/disk1s1"));
++    assert(!ownerDevices("/dev/disk3s1", "/dev/disk3s2"));
++    assert(!ownerDevices(nullptr, "/dev/disk1s1"));
++
++    constexpr auto p = "/private/preboot", h = "/private/var/hardware", x = "/private/xarts";
++    auto keep = shouldIncludeSystemVolumePath;
++    Scan s{1, 2};
++    assert(keep(p,p,"bindfs",3,s)); // outside expected order
++    assert(keep("/","/","apfs",1,s));
++    assert(!keep(p,p,"bindfs",3,s));
++    assert(!keep(h,"/private/var","apfs",2,s));
++    assert(!keep(x,"/","apfs",1,s));
++    assert(s.excluded == 3 && s.count == 0);
++    assert(!keep("/","/","apfs",1,s));
++    assert(!keep(h,h,"apfs",2,s));
++    assert(!keep(x,x,"apfs",1,s));
++    assert(!keep(h,"/other","apfs",44,s));
++    assert(keep("/unrelated","/","apfs",1,s));
++    assert(keep(nullptr,p,"apfs",1,s));
++    assert(keep(p,nullptr,"apfs",1,s));
++    assert(keep(p,p,nullptr,1,s));
++    assert(keep(p,p,"apfs",0,s));
++
++    Scan future{1,2};
++    assert(keep("/","/","apfs",1,future));
++    assert(keep(p,p,"apfs",3,future));
++    assert(keep(h,h,"apfs",0x100000003ULL,future));
++    assert(keep(x,x,"apfs",5,future));
++    assert(!keep(x,x,"apfs",3,future));
++    assert(future.count == 3 && future.excluded == 1);
++    Scan invalid{1,1};
++    assert(keep("/","/","apfs",1,invalid));
++    assert(keep(x,"/","apfs",1,invalid));
++    puts("StorageCompat PASS: options, owner layout, aliases, independent volumes, fail-open");
++}

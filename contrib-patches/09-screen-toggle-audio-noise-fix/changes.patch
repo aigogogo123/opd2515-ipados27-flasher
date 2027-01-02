@@ -1,0 +1,220 @@
+diff --git a/board/opd2515/package/Opd2515AudioDevice.cpp b/board/opd2515/package/Opd2515AudioDevice.cpp
+index ce197c5..93dd451 100644
+--- a/board/opd2515/package/Opd2515AudioDevice.cpp
++++ b/board/opd2515/package/Opd2515AudioDevice.cpp
+@@ -338,6 +338,7 @@ int  opd2515_rproc_audio_is_sleep_pd(void);
+ void opd2515_stage6_mic_set_sleep(int sleeping);
+ void opd2515_stage6_mic_ensure_live(void);
+ int  opd2515_lpm_is_sleeping(void);
++void opd2515_lpm_set_audio_active(int active);
+ int32_t opd2515_rproc_audio_ring_err_frames(void) __attribute__((weak_import));
+ int32_t opd2515_sensors_get_orient(uint32_t *out_seq) __attribute__((weak_import));
+ }
+@@ -348,13 +349,13 @@ namespace {
+ 
+ enum : uint32_t {
+     kRate             = 48000u,
+-    kPeriodFrames     = 256u,         // 5.333 ms (16 periods per 4096-frame ring)
+-    kRingFrames       = 4096u,        // 85.333 ms (16 KiB exact @ stereo 16-bit; 16 KiB-aligned for arm64e audiomxd)
++    kPeriodFrames     = 256u,         // 5.333 ms (64 periods per 16384-frame ring)
++    kRingFrames       = 16384u,       // 341.333 ms (64 KiB stereo / 32 KiB mono; divides 1024 & 4096 long-pull evenly)
+     kRingAlignBytes   = 16384u,       // 16 KiB ARM64 page alignment floor
+     kChannels         = 2u,
+     kMicChannels      = 1u,
+     kStreamID         = 1u,
+-    kSafetyOffset     = 2u * kPeriodFrames,       // 10.67 ms jitter safety margin (wants output trap = false)
++    kSafetyOffset     = 3u * kPeriodFrames,       // 16.0 ms safety margin (absorbs 16-31 ms long-pull buffer switches; 16384/2 - 768 >= 4096)
+     kLatency          = kPeriodFrames + 2880u,    // 65.3 ms true output latency (5.33ms period + 40ms ADSP inFlight + 20ms prefill)
+     kDpLatency        = 2u * kPeriodFrames,
+     kTransportBuiltIn = 0x626c746eu,  // 'bltn'
+@@ -1157,10 +1158,14 @@ IOReturn Opd2515AudioDevice::startIO() {
+         __atomic_fetch_sub(&gSpkStartPending, 1u, __ATOMIC_ACQ_REL);
+         if (gAudioSleepLock) IOLockUnlock(gAudioSleepLock);
+     }
++    if (!isDp && !isInput && ok) {
++        opd2515_lpm_set_audio_active(1);
++    }
+     return ok ? kIOReturnSuccess : kIOReturnNoResources;
+ }
+ 
+ IOReturn Opd2515AudioDevice::stopIO() {
++    bool notifySpkStop = false;
+     IOLockLock(lock);
+     if (running) {
+         running = false;
+@@ -1178,9 +1183,13 @@ IOReturn Opd2515AudioDevice::stopIO() {
+             // Next startIO() calls gMicRing.beginSession(startTime) to discard any residual unread samples.
+         } else {
+             __atomic_store_n(&gRunning, 0u, __ATOMIC_RELEASE);
++            notifySpkStop = true;
+         }
+     }
+     IOLockUnlock(lock);
++    if (notifySpkStop) {
++        opd2515_lpm_set_audio_active(0);
++    }
+     if (!isDp &&
+         __atomic_load_n(&gAudioScreenOff, __ATOMIC_ACQUIRE) != 0u &&
+         __atomic_load_n(&gAudioSleepEnable, __ATOMIC_ACQUIRE) != 0u) {
+@@ -2129,10 +2138,15 @@ extern "C" void opd2515_audio_set_sleep(int sleeping) {
+         }
+         if (gAudioSleepLock) IOLockUnlock(gAudioSleepLock);
+     } else {
++        bool needRprocWake = false;
+         if (gAudioSleepLock) IOLockLock(gAudioSleepLock);
++        needRprocWake = gAudioSleepGate.isSleepingOrDraining() ||
++                        (opd2515_rproc_audio_is_sleep_pd() != 0);
+         (void)gAudioSleepGate.exitSleep();
+         (void)gMicSleepGate.exitSleep();
+-        opd2515_rproc_audio_sleep_notify(0);
++        if (needRprocWake) {
++            opd2515_rproc_audio_sleep_notify(0);
++        }
+         if (gAudioSleepLock) IOLockUnlock(gAudioSleepLock);
+         opd2515_stage6_mic_set_sleep(0);
+     }
+diff --git a/board/opd2515/package/Opd2515Lpm.cpp b/board/opd2515/package/Opd2515Lpm.cpp
+index a244c0a..368bd84 100644
+--- a/board/opd2515/package/Opd2515Lpm.cpp
++++ b/board/opd2515/package/Opd2515Lpm.cpp
+@@ -292,6 +292,21 @@ extern "C" void opd2515_lpm_set_host_idle_hold(int hold) {
+     if (gLpm.idleLock) IOLockUnlock(gLpm.idleLock);
+ }
+ 
++extern "C" void opd2515_lpm_set_audio_active(int active) {
++    if (active) {
++        // Release dark Prime sleep park immediately when playback is active so audiomxd
++        // long-pull transitions never stall on thread migration.
++        __atomic_store_n(&opd2515_prime_sleep_park, 0u, __ATOMIC_RELEASE);
++    }
++    if (gLpm.idleLock) IOLockLock(gLpm.idleLock);
++    const uint32_t cur = opd2515_psci_idle_get_mode();
++    const uint32_t want = gLpm.idleArb.setAudioActive(active != 0, cur);
++    if (want != cur) {
++        (void)opd2515_psci_idle_set_mode(want);
++    }
++    if (gLpm.idleLock) IOLockUnlock(gLpm.idleLock);
++}
++
+ extern "C" int opd2515_lpm_set_user_idle_mode(uint32_t mode) {
+     if (mode > 3u) return -22;
+     if (gLpm.idleLock) IOLockLock(gLpm.idleLock);
+diff --git a/board/opd2515/package/Opd2515Lpm.h b/board/opd2515/package/Opd2515Lpm.h
+index aa63d55..1fb6f9f 100644
+--- a/board/opd2515/package/Opd2515Lpm.h
++++ b/board/opd2515/package/Opd2515Lpm.h
+@@ -21,8 +21,10 @@ void opd2515_lpm_set_sleeping(int sleeping);
+ int  opd2515_lpm_is_sleeping(void);
+ 
+ // Arbitrated PSCI idle mode control: distinguishes user base mode, screen-off auto SS3,
+-// and temporary USB Host WFI hold so CL5->SS3->Host->Wake->Unplug never leaks SS3 to lit screen.
++// active-audio SS3 hold, and temporary USB Host WFI hold so CL5->SS3->Host->Wake->Unplug
++// never leaks SS3 to lit screen and lock-screen playback never enters SS3 until playback stops.
+ void opd2515_lpm_set_host_idle_hold(int hold);
++void opd2515_lpm_set_audio_active(int active);
+ int  opd2515_lpm_set_user_idle_mode(uint32_t mode);
+ 
+ // Common poller wakeup grid (kern.opd2515.poll_grid: 0=off, 1=screen on, 2=screen on+off).
+diff --git a/board/opd2515/package/Opd2515LpmProto.h b/board/opd2515/package/Opd2515LpmProto.h
+index 1b441ae..2764f9e 100644
+--- a/board/opd2515/package/Opd2515LpmProto.h
++++ b/board/opd2515/package/Opd2515LpmProto.h
+@@ -182,16 +182,18 @@ static inline uint32_t quietStep(QuietState &st, uint64_t nowMs, uint32_t mode,
+ }
+ 
+ // ---------------------------------------------------------------------------
+-// 6. PSCI idle mode arbiter (P2-1): user base, screen-off auto SS3, USB Host WFI hold
++// 6. PSCI idle mode arbiter (P2-1): user base, screen-off auto SS3, audio & USB Host holds
+ // ---------------------------------------------------------------------------
+-// Keeps user base mode, screen-off auto-SS3 promotion, and USB Host WFI override orthogonal
+-// so CL5(2) -> screen-off SS3(3) -> Host WFI(0) -> screen-on -> unplug Dock restores CL5(2),
+-// never leaking SS3(3) onto a lit screen.
++// Keeps user base mode, screen-off auto-SS3 promotion, active-audio SS3 hold, and USB Host
++// WFI override orthogonal so CL5(2) -> screen-off SS3(3) -> Host WFI(0) -> screen-on ->
++// unplug Dock restores CL5(2), never leaking SS3(3) onto a lit screen, and lock-screen audio
++// playback stays at CL5(2) until playback stops.
+ struct PsciIdleModeArbiter {
+     uint32_t userBaseMode = 2u;
+     bool     baseInited   = false;
+     bool     sleeping     = false;
+     bool     hostHold     = false;
++    bool     audioActive  = false;
+ 
+     void syncBaseIfUninit(uint32_t currentHwMode) {
+         if (!baseInited) {
+@@ -202,7 +204,7 @@ struct PsciIdleModeArbiter {
+ 
+     uint32_t effectiveMode() const {
+         if (hostHold) return 0u;
+-        if (sleeping && userBaseMode == 2u) return 3u;
++        if (sleeping && !audioActive && userBaseMode == 2u) return 3u;
+         return userBaseMode;
+     }
+ 
+@@ -223,6 +225,12 @@ struct PsciIdleModeArbiter {
+         hostHold = on;
+         return effectiveMode();
+     }
++
++    uint32_t setAudioActive(bool on, uint32_t currentHwMode) {
++        syncBaseIfUninit(currentHwMode);
++        audioActive = on;
++        return effectiveMode();
++    }
+ };
+ 
+ } // namespace opd2515_lpm
+diff --git a/board/opd2515/package/Opd2515ThermalPower.cpp b/board/opd2515/package/Opd2515ThermalPower.cpp
+index 98859eb..0c5bc7c 100644
+--- a/board/opd2515/package/Opd2515ThermalPower.cpp
++++ b/board/opd2515/package/Opd2515ThermalPower.cpp
+@@ -35,6 +35,7 @@
+ 
+ using namespace opd2515_power;
+ extern "C" int opd2515_buttons_is_screen_off(void);
++extern "C" int opd2515_audio_spk_is_running(void);
+ extern "C" int opd2515_buttons_is_sleep_paced(void);
+ 
+ typedef struct processor *processor_t;
+@@ -1303,7 +1304,8 @@ static void govTickOnce() {
+     const uint8_t p             = __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
+ 
+     const bool sleeping = (opd2515_lpm_is_sleeping() != 0);
+-    __atomic_store_n(&opd2515_prime_sleep_park, (pacedOff && sleeping) ? 1u : 0u, __ATOMIC_RELEASE);
++    const bool audioActive = (opd2515_audio_spk_is_running() != 0);
++    __atomic_store_n(&opd2515_prime_sleep_park, (pacedOff && sleeping && !audioActive) ? 1u : 0u, __ATOMIC_RELEASE);
+     opd2515_quiet_tick(busiest[0] > busiest[1] ? busiest[0] : busiest[1],
+                        (uiActive || fastSwapActive) ? 1 : 0,
+                        (off || sleeping) ? 1 : 0);
+diff --git a/tests/lpm_host_test.cpp b/tests/lpm_host_test.cpp
+index defbf28..71c35bc 100644
+--- a/tests/lpm_host_test.cpp
++++ b/tests/lpm_host_test.cpp
+@@ -157,6 +157,27 @@ static void testPsciIdleModeArbiter() {
+     CHECK(hw == 3u);
+     hw = arb.setSleeping(false, hw);
+     CHECK(hw == 3u);
++
++    // Active lock-screen audio holds CL5(2) instead of promoting to SS3(3);
++    // stopping playback while dark promotes to SS3(3) immediately.
++    arb = {};
++    hw = 2u;
++    hw = arb.setAudioActive(true, hw);
++    CHECK(hw == 2u);
++    hw = arb.setSleeping(true, hw);
++    CHECK(hw == 2u); // audio active -> hold CL5, do NOT enter SS3
++    hw = arb.setAudioActive(false, hw);
++    CHECK(hw == 3u); // playback stopped while dark -> promote to SS3 immediately
++    hw = arb.setAudioActive(true, hw);
++    CHECK(hw == 2u); // playback resumed while dark -> drop back to CL5 immediately
++    hw = arb.setHostHold(true, hw);
++    CHECK(hw == 0u); // USB Host WFI still dominates audioActive
++    hw = arb.setHostHold(false, hw);
++    CHECK(hw == 2u); // restores CL5 while audio still active
++    hw = arb.setSleeping(false, hw);
++    CHECK(hw == 2u);
++    hw = arb.setAudioActive(false, hw);
++    CHECK(hw == 2u);
+ }
+ 
+ static void testP111ThermalPowerArbiterIntegration() {

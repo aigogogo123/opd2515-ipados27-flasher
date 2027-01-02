@@ -1,0 +1,674 @@
+diff --git a/kits/AppleAuthStore/compat/AppleAuthStoreCompat.mm b/kits/AppleAuthStore/compat/AppleAuthStoreCompat.mm
+index 2e1e65e..19e2684 100644
+--- a/kits/AppleAuthStore/compat/AppleAuthStoreCompat.mm
++++ b/kits/AppleAuthStore/compat/AppleAuthStoreCompat.mm
+@@ -4637,8 +4637,9 @@ static __thread int t_in_sapd_verify = 0;
+ static NSData *
+ rw_sapd_sign(NSData *data)
+ {
++	/* Allow 0-byte NSData payloads: itunescloudd signs empty GET bodies (e.g. librarydaap/daap/update). */
+ 	if (t_in_sapd_sign > 0 || data == nil || ![data isKindOfClass:[NSData class]] ||
+-	    data.length == 0 || data.length > 4 * 1024 * 1024) {
++	    data.length > 4 * 1024 * 1024) {
+ 		return nil;
+ 	}
+ 	if (rw_is_main_thread()) {
+@@ -5235,14 +5236,16 @@ static BOOL
+ hook_ic_fpsap_sign(id self, SEL _cmd, id data, NSData *__autoreleasing *sigOut, NSError *__autoreleasing *error)
+ {
+ 	bool is_stub = (objc_getAssociatedObject(self, kRwIcFpSapStubKey) != nil);
+-	if (t_in_ic_sap == 0 && [data isKindOfClass:[NSData class]] && [(NSData *)data length] > 0) {
++	NSData *signInput = (data == nil) ? [NSData data]
++	                  : ([data isKindOfClass:[NSData class]] ? (NSData *)data : nil);
++	if (t_in_ic_sap == 0 && signInput != nil) {
+ 		t_in_ic_sap++;
+-		NSData *sig = rw_sapd_sign((NSData *)data);
++		NSData *sig = rw_sapd_sign(signInput);
+ 		t_in_ic_sap--;
+ 		if (sig.length > 0) {
+ 			if (__atomic_fetch_add(&g_ic_sap_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+ 				rw_log("unixnu_auth[%s]: ICFPSAPContext signData %lu -> %lu B\n",
+-				    g_proc, (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
++				    g_proc, (unsigned long)signInput.length, (unsigned long)sig.length);
+ 			}
+ 			if (sigOut != NULL) {
+ 				*sigOut = sig;
+diff --git a/scripts/music-bridge/MusicBridge.mm b/scripts/music-bridge/MusicBridge.mm
+index c6e1629..2e34ad1 100644
+--- a/scripts/music-bridge/MusicBridge.mm
++++ b/scripts/music-bridge/MusicBridge.mm
+@@ -165,9 +165,9 @@ constexpr double kClockFollowUpThreshold = 0.3;
+ // Buffering / cold-start playhead pinning: keep the silent WAV near targetStart via seekToTime: (NEVER
+ // [AVPlayer setRate:0], which trips MPCPlaybackEngine's FSM back to PausedState) until Chrome starts playing
+ // this track, bounded by kBufferHoldMaxSeconds so UI never freezes forever on error.
+-constexpr double kBufferHoldThreshold = 0.6;
+-constexpr double kBufferHoldMinInterval = 0.8;
+-constexpr double kBufferHoldSettleDelay = 0.5;
++constexpr double kBufferHoldThreshold = 0.25;
++constexpr double kBufferHoldMinInterval = 0.35;
++constexpr double kBufferHoldSettleDelay = 0.20;
+ constexpr double kBufferHoldMaxSeconds = 20.0;
+ // A load the sidecar lost (relaunched Chrome, failed setQueue) is requested again at most this often.
+ constexpr double kLoadResendInterval = 10.0;
+@@ -575,6 +575,18 @@ void backendWarmup() {
+     }
+ }
+ 
++void backendPrefetchHls(int64_t adamID, int64_t secondaryAdamID) {
++    if (adamID <= 0 || g_terminating.load(std::memory_order_acquire)) {
++        return;
++    }
++    if (auto *fp = g_fpPtr.load(std::memory_order_acquire)) {
++        std::string sec = (secondaryAdamID > 0 && secondaryAdamID != adamID)
++                              ? std::to_string(secondaryAdamID)
++                              : std::string{};
++        fp->prefetchHls(std::to_string(adamID), sec);
++    }
++}
++
+ int backendLoadPlay(const unixnu::music::FairPlayTrackRequest &req) {
+     if (ensureBackendInitialized() == 1) {
+         g_fpPtr.load(std::memory_order_acquire)->loadPlay(req);
+@@ -883,11 +895,15 @@ int64_t resolveBridgedAdamID(id item) {
+ using IMP_Void = void (*)(id, SEL);
+ using IMP_Bool = BOOL (*)(id, SEL);
+ using IMP_Int64 = int64_t (*)(id, SEL);
++using IMP_VoidObj = void (*)(id, SEL, id);
+ using IMP_HLS = void (*)(id, SEL, id, id, BOOL);
+ using IMP_Seek = void (*)(id, SEL, CMTime, CMTime, CMTime, void (^)(BOOL));
+ using IMP_Float = void (*)(id, SEL, float);
+ using IMP_ReplaceItem = void (*)(id, SEL, AVPlayerItem *);
+ using IMP_MPC_PrepHLS = void (*)(id, SEL, id, id, id, id, id, uint64_t, BOOL);
++using IMP_MPC_DecorateRes = id (*)(id, SEL, id, id);
++using IMP_MPC_IsResValid = BOOL (*)(id, SEL, id, NSError **);
++using IMP_MPC_CachableAsset = id (*)(id, SEL, NSURL *, BOOL, id);
+ 
+ IMP_Void g_orig_ITMP_createAVAsset = nullptr;
+ IMP_Void g_orig_ITMP_createAVPlayerItem = nullptr;
+@@ -898,6 +914,12 @@ IMP_Void g_orig_ITMP_didResignActive = nullptr;
+ IMP_Void g_orig_ITAVAsset_loadAVAsset = nullptr;
+ IMP_Void g_orig_MPCSubLoadOp_execute = nullptr;
+ IMP_Int64 g_orig_MPC_leasePlaybackPreventionState = nullptr;
++IMP_Bool g_orig_MPC_shouldPreventPlayback = nullptr;
++IMP_Bool g_orig_MPC_usesSubscriptionLease = nullptr;
++IMP_VoidObj g_orig_MPC_updatePreventionStatus = nullptr;
++IMP_MPC_DecorateRes g_orig_MPC_decorateAssetLoadResult = nullptr;
++IMP_MPC_IsResValid g_orig_MPC_isAssetLoadResultValid = nullptr;
++IMP_MPC_CachableAsset g_orig_MPC_cachableAssetWithURL = nullptr;
+ IMP_Bool g_orig_MPAVItem_shouldPreventPlayback = nullptr;
+ IMP_ReplaceItem g_orig_MPAVItem_setPlayerItem = nullptr;
+ IMP_Void g_orig_MPC_didBecomeActive = nullptr;
+@@ -1377,6 +1399,218 @@ int64_t swz_MPC_leasePlaybackPreventionState(id self, SEL _cmd) {
+     return g_orig_MPC_leasePlaybackPreventionState(self, _cmd);
+ }
+ 
++BOOL swz_MPC_shouldPreventPlayback(id self, SEL _cmd) {
++    if (resolveMpcBridgedAdamID(self) > 0) {
++        return NO;
++    }
++    return g_orig_MPC_shouldPreventPlayback(self, _cmd);
++}
++
++BOOL swz_MPC_usesSubscriptionLease(id self, SEL _cmd) {
++    if (resolveMpcBridgedAdamID(self) > 0) {
++        return NO;
++    }
++    return g_orig_MPC_usesSubscriptionLease(self, _cmd);
++}
++
++void swz_MPC_updatePreventionStatus(id self, SEL _cmd, id leaseSession) {
++    if (resolveMpcBridgedAdamID(self) > 0) {
++        return;
++    }
++    g_orig_MPC_updatePreventionStatus(self, _cmd, leaseSession);
++}
++
++static bool isSilentPlaceholderURL(NSURL *url) {
++    return url && url.isFileURL && url.path.length > 0 &&
++           [url.path containsString:@"unixnu-music-silence"];
++}
++
++static double resolveMpcItemDuration(id item, UniXNUBridgedTrackMeta *meta) {
++    double dur = invokeDoubleSelector(item, sel_registerName("durationFromExternalMetadata"));
++    if (!isfinite(dur) || dur <= 0.5) {
++        id genericObj = invokeObjSelector(item, sel_registerName("genericObject"));
++        id song = genericObj ? invokeObjSelector(genericObj, sel_registerName("song")) : nil;
++        if (!song && genericObj) {
++            id entry = invokeObjSelector(genericObj, sel_registerName("playlistEntry"));
++            song = entry ? invokeObjSelector(entry, sel_registerName("song")) : nil;
++        }
++        if (!song && genericObj) {
++            id flat = invokeObjSelector(genericObj, sel_registerName("flattenedGenericObject"));
++            song = flat ? invokeObjSelector(flat, sel_registerName("song")) : nil;
++        }
++        if (song) {
++            dur = invokeDoubleSelector(song, sel_registerName("duration"));
++        }
++    }
++    if ((!isfinite(dur) || dur <= 0.5) && meta && isfinite(meta.durationSec) && meta.durationSec > 0.5) {
++        dur = meta.durationSec;
++    }
++    if (!isfinite(dur) || dur <= 0.5) {
++        dur = 240.0;
++    }
++    return dur;
++}
++
++static bool bridgeMpcAssetLoadResult(id item, id res, const char *origin) {
++    if (!item || !res) {
++        return false;
++    }
++    int64_t adamID = resolveMpcBridgedAdamID(item);
++    if (adamID <= 0) {
++        return false;
++    }
++    NSURL *origURL = coerceAssetURL(invokeObjSelector(res, sel_registerName("assetURL")));
++    if (isSilentPlaceholderURL(origURL)) {
++        return false;
++    }
++    BOOL origIsHLS = invokeBoolSelector(res, sel_registerName("isHLSAsset"));
++    int64_t origProt = invokeInt64Selector(res, sel_registerName("assetProtectionType"));
++    if (origProt == 0 && isUnencryptedLocalURL(origURL, origIsHLS)) {
++        return false;
++    }
++
++    UniXNUBridgedTrackMeta *meta = objc_getAssociatedObject(item, kBridgedTrackMetaKey);
++    if (!meta) {
++        meta = loadMpcMetaCached(adamID);
++    }
++    if (!meta) {
++        meta = [[UniXNUBridgedTrackMeta alloc] init];
++    }
++    NSString *origExt = origURL.pathExtension.lowercaseString ?: @"";
++    if (origURL.absoluteString.length > 0 && (origIsHLS || [origExt isEqualToString:@"m3u8"])) {
++        if (meta.hlsUrl.length == 0) meta.hlsUrl = origURL.absoluteString;
++    }
++    NSURL *altPl = coerceAssetURL(invokeObjSelector(res, sel_registerName("alternateHLSPlaylistURL")));
++    if (altPl.absoluteString.length > 0 && meta.hlsUrl.length == 0) {
++        meta.hlsUrl = altPl.absoluteString;
++    }
++    NSURL *cert = coerceAssetURL(invokeObjSelector(res, sel_registerName("streamingKeyCertificateURL")));
++    if (!cert) cert = coerceAssetURL(invokeObjSelector(res, sel_registerName("alternateHLSKeyCertificateURL")));
++    if (cert.absoluteString.length > 0 && meta.certUrl.length == 0) {
++        meta.certUrl = cert.absoluteString;
++    }
++    NSURL *ksm = coerceAssetURL(invokeObjSelector(res, sel_registerName("streamingKeyServerURL")));
++    if (!ksm) ksm = coerceAssetURL(invokeObjSelector(res, sel_registerName("alternateHLSKeyServerURL")));
++    if (ksm.absoluteString.length > 0 && meta.ksmUrl.length == 0) {
++        meta.ksmUrl = ksm.absoluteString;
++    }
++    int64_t ks = safeReadInt64OrNumberSelector(res, sel_registerName("streamingKeyAdamID"));
++    if (ks > 0 && meta.keyServerAdamID <= 0) {
++        meta.keyServerAdamID = ks;
++    }
++
++    double dur = resolveMpcItemDuration(item, meta);
++    meta.durationSec = dur;
++    storeMpcMetaCached(adamID, meta);
++    objc_setAssociatedObject(item, kBridgedTrackMetaKey, meta, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    objc_setAssociatedObject(item, kBridgedDurationKey, @(dur), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++
++    NSURL *silentURL = ensureSilentWavForDuration(dur);
++    if (!silentURL) {
++        return false;
++    }
++
++    using SetObjFn = void (*)(id, SEL, id);
++    using SetBoolFn = void (*)(id, SEL, BOOL);
++    using SetIntFn = void (*)(id, SEL, int64_t);
++    auto setObj = [&](const char *selName, id val) {
++        SEL s = sel_registerName(selName);
++        if ([res respondsToSelector:s]) {
++            reinterpret_cast<SetObjFn>(objc_msgSend)(res, s, val);
++        }
++    };
++    auto setBool = [&](const char *selName, BOOL val) {
++        SEL s = sel_registerName(selName);
++        if ([res respondsToSelector:s]) {
++            reinterpret_cast<SetBoolFn>(objc_msgSend)(res, s, val);
++        }
++    };
++    auto setInt = [&](const char *selName, int64_t val) {
++        SEL s = sel_registerName(selName);
++        if ([res respondsToSelector:s]) {
++            reinterpret_cast<SetIntFn>(objc_msgSend)(res, s, val);
++        }
++    };
++
++    setObj("setAssetURL:", silentURL);
++    setObj("setAssetPathExtension:", @"wav");
++    setBool("setIsHLSAsset:", NO);
++    setInt("setAssetProtectionType:", 0);
++    setBool("setIsCloudStreamingAsset:", NO);
++    setBool("setOnlineSubscriptionKeysRequired:", NO);
++    setBool("setITunesStoreStream:", NO);
++    setBool("setDownloadedAsset:", NO);
++    setBool("setAllowsAssetCaching:", NO);
++    setBool("setAllowsAssetInfoCaching:", NO);
++    setObj("setPurchaseBundleDictionary:", nil);
++    setObj("setStreamingKeyCertificateURL:", nil);
++    setObj("setStreamingKeyServerURL:", nil);
++    setObj("setStreamingKeyAdamID:", nil);
++    setObj("setAlternateHLSPlaylistURL:", nil);
++    setObj("setAlternateHLSKeyCertificateURL:", nil);
++    setObj("setAlternateHLSKeyServerURL:", nil);
++    setObj("setSuzeLeaseID:", nil);
++    setInt("setAudioAssetType:", 1);
++    setInt("setSource:", 3);
++
++    os_log(bridgeLog(), "MPC %{public}s bridged adamID=%lld dur=%.1f origExt=%{public}@ hls=%d",
++           origin, (long long)adamID, dur, origExt, meta.hlsUrl.length > 0 ? 1 : 0);
++    if (meta.hlsUrl.length == 0) {
++        backendPrefetchHls(adamID, meta.keyServerAdamID);
++    }
++    return true;
++}
++
++id swz_MPC_decorateAssetLoadResult(id self, SEL _cmd, id loadResult, id urlBag) {
++    id res = g_orig_MPC_decorateAssetLoadResult(self, _cmd, loadResult, urlBag);
++    @try {
++        bridgeMpcAssetLoadResult(self, res, "decorateAssetLoadResult");
++    } @catch (NSException *ex) {
++        os_log(bridgeLog(), "MPC decorateAssetLoadResult exception: %{public}@", ex.reason ?: @"unknown");
++    }
++    return res;
++}
++
++BOOL swz_MPC_isAssetLoadResultValid(id self, SEL _cmd, id loadResult, NSError **outError) {
++    @try {
++        bridgeMpcAssetLoadResult(self, loadResult, "isAssetLoadResultValid");
++    } @catch (NSException *ex) {
++        os_log(bridgeLog(), "MPC isAssetLoadResultValid exception: %{public}@", ex.reason ?: @"unknown");
++    }
++    return g_orig_MPC_isAssetLoadResultValid(self, _cmd, loadResult, outError);
++}
++
++id swz_MPC_cachableAssetWithURL(id self, SEL _cmd, NSURL *url, BOOL isHLS, id options) {
++    @try {
++        if (url && !isSilentPlaceholderURL(url)) {
++            int64_t adamID = resolveMpcBridgedAdamID(self);
++            if (adamID > 0 && !isUnencryptedLocalURL(url, isHLS)) {
++                UniXNUBridgedTrackMeta *meta = objc_getAssociatedObject(self, kBridgedTrackMetaKey);
++                if (!meta) meta = loadMpcMetaCached(adamID);
++                if (!meta) meta = [[UniXNUBridgedTrackMeta alloc] init];
++                NSString *origExt = url.pathExtension.lowercaseString ?: @"";
++                if ((isHLS || [origExt isEqualToString:@"m3u8"]) && meta.hlsUrl.length == 0) {
++                    meta.hlsUrl = url.absoluteString;
++                }
++                double dur = resolveMpcItemDuration(self, meta);
++                meta.durationSec = dur;
++                storeMpcMetaCached(adamID, meta);
++                objc_setAssociatedObject(self, kBridgedTrackMetaKey, meta, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++                objc_setAssociatedObject(self, kBridgedDurationKey, @(dur), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++                NSURL *silentURL = ensureSilentWavForDuration(dur);
++                if (silentURL) {
++                    os_log(bridgeLog(), "MPC cachableAssetWithURL bridged adamID=%lld dur=%.1f origExt=%{public}@",
++                           (long long)adamID, dur, origExt);
++                    return g_orig_MPC_cachableAssetWithURL(self, _cmd, silentURL, NO, nil);
++                }
++            }
++        }
++    } @catch (NSException *ex) {
++        os_log(bridgeLog(), "MPC cachableAssetWithURL exception: %{public}@", ex.reason ?: @"unknown");
++    }
++    return g_orig_MPC_cachableAssetWithURL(self, _cmd, url, isHLS, options);
++}
++
+ BOOL swz_MPAVItem_shouldPreventPlayback(id self, SEL _cmd) {
+     if (g_mpcGenericAVItemCls && [self isKindOfClass:g_mpcGenericAVItemCls] && resolveMpcBridgedAdamID(self) > 0) {
+         return NO;
+@@ -2298,6 +2532,18 @@ void installMpcHooksIfLoaded() {
+                             swz_MPCSubLoadOp_execute, &g_orig_MPCSubLoadOp_execute);
+     hookMethod(mpcItemCls, sel_registerName("leasePlaybackPreventionState"),
+                swz_MPC_leasePlaybackPreventionState, &g_orig_MPC_leasePlaybackPreventionState);
++    bool okMpcPrevent = hookMethod(mpcItemCls, sel_registerName("shouldPreventPlayback"),
++                                   swz_MPC_shouldPreventPlayback, &g_orig_MPC_shouldPreventPlayback);
++    bool okMpcUseLease = hookMethod(mpcItemCls, sel_registerName("usesSubscriptionLease"),
++                                    swz_MPC_usesSubscriptionLease, &g_orig_MPC_usesSubscriptionLease);
++    bool okMpcUpdatePrev = hookMethod(mpcItemCls, sel_registerName("_updatePreventionStatusWithLeaseSession:"),
++                                      swz_MPC_updatePreventionStatus, &g_orig_MPC_updatePreventionStatus);
++    bool okMpcDecorate = hookMethod(mpcItemCls, sel_registerName("_decorateAssetLoadResult:withURLBag:"),
++                                    swz_MPC_decorateAssetLoadResult, &g_orig_MPC_decorateAssetLoadResult);
++    bool okMpcValid = hookMethod(mpcItemCls, sel_registerName("_isAssetLoadResultValidForPlayback:error:"),
++                                 swz_MPC_isAssetLoadResultValid, &g_orig_MPC_isAssetLoadResultValid);
++    bool okMpcCachable = hookMethod(mpcItemCls, sel_registerName("cachableAssetWithURL:isHLS:options:"),
++                                    swz_MPC_cachableAssetWithURL, &g_orig_MPC_cachableAssetWithURL);
+     if (mpItemCls) {
+         hookMethod(mpItemCls, sel_registerName("shouldPreventPlayback"),
+                    swz_MPAVItem_shouldPreventPlayback, &g_orig_MPAVItem_shouldPreventPlayback);
+@@ -2316,7 +2562,9 @@ void installMpcHooksIfLoaded() {
+                    swz_MPC_setRelVol, &g_orig_MPC_setRelVol);
+     }
+     g_mpcHooksInstalled = true;
+-    os_log(bridgeLog(), "MusicBridge installed iPadOS MediaPlaybackCore hooks (subLoadOp=%d)", okSub ? 1 : 0);
++    os_log(bridgeLog(), "MusicBridge installed iPadOS MediaPlaybackCore hooks (subLoadOp=%d mpcPrevent=%d mpcUseLease=%d mpcUpdatePrev=%d decorate=%d valid=%d cachable=%d)",
++           okSub ? 1 : 0, okMpcPrevent ? 1 : 0, okMpcUseLease ? 1 : 0, okMpcUpdatePrev ? 1 : 0,
++           okMpcDecorate ? 1 : 0, okMpcValid ? 1 : 0, okMpcCachable ? 1 : 0);
+ }
+ 
+ void installMusicBridgeHooks() {
+@@ -2424,7 +2672,11 @@ void installMusicBridgeHooks() {
+                         if (unixnu::music::MusicEmeController *ctrl = g_emePtr.load(std::memory_order_acquire)) {
+                             ctrl->setAppFinishedLaunching(true);
+                         }
++#if TARGET_OS_IOS
++                        int64_t delayMs = 300;
++#else
+                         int64_t delayMs = 1500;
++#endif
+                         if (const char *envDelay = getenv("UNIXNU_MUSIC_WARMUP_DELAY_MS");
+                             envDelay && envDelay[0] != '\0') {
+                             delayMs = std::max<int64_t>(0, atoll(envDelay));
+diff --git a/scripts/music-bridge/MusicFairPlayController.hpp b/scripts/music-bridge/MusicFairPlayController.hpp
+index d257fd9..c29367c 100644
+--- a/scripts/music-bridge/MusicFairPlayController.hpp
++++ b/scripts/music-bridge/MusicFairPlayController.hpp
+@@ -15,7 +15,9 @@
+ #include <condition_variable>
+ #include <cstdint>
+ #include <deque>
++#include <memory>
+ #include <mutex>
++#include <utility>
+ #include <string>
+ #include <thread>
+ #include <vector>
+@@ -200,6 +202,7 @@ public:
+     bool appFinishedLaunching() const noexcept { return appFinishedLaunching_.load(std::memory_order_acquire); }
+ 
+     void warmup();
++    void prefetchHls(const std::string &adamId, const std::string &secondaryAdamId = {});
+     void loadPlay(const FairPlayTrackRequest &req);
+     void play();
+     void pause();
+diff --git a/scripts/music-bridge/MusicFairPlayController.mm b/scripts/music-bridge/MusicFairPlayController.mm
+index c3ff937..2a53a9a 100644
+--- a/scripts/music-bridge/MusicFairPlayController.mm
++++ b/scripts/music-bridge/MusicFairPlayController.mm
+@@ -38,6 +38,7 @@
+ #include <cmath>
+ #include <memory>
+ #include <unordered_map>
++#include <unordered_set>
+ 
+ namespace unixnu::music {
+ 
+@@ -1792,6 +1793,19 @@ struct MusicFairPlayController::Impl {
+     // Worker-thread owned rolling history of automatic flush events for loop protection
+     std::deque<AutoFlushEvent> autoFlushHistory;
+ 
++    // Thread-safe shared cache for background amp-api enhancedHls prefetch (owned via shared_ptr so
++    // async NSURLSession completion blocks never touch destroyed controller memory during shutdown).
++    struct HlsPrefetchCache {
++        std::mutex mu;
++        std::unordered_map<std::string, std::string> hlsByAdamId;
++        std::unordered_set<std::string> inFlight;
++        std::string countryCode;
++        std::string mediaApiHost;
++        std::string devToken;
++        double devTokenMono = -10000.0;
++    };
++    std::shared_ptr<HlsPrefetchCache> prefetchCache = std::make_shared<HlsPrefetchCache>();
++
+     // Cached FairPlay cert & MovieId session in unixnu-corefp-helper
+     std::string cachedBagCertUrl;
+     std::string cachedBagEnhancedKsmUrl;
+@@ -1800,7 +1814,6 @@ struct MusicFairPlayController::Impl {
+     std::string cachedBagMediaApiHost;
+     std::string cachedDevToken;
+     double cachedDevTokenMono = -10000.0;
+-    std::unordered_map<std::string, std::string> cachedHlsUrlByAdamId;
+     double lastBagAttemptMono = -1000.0;
+     std::string cachedCertUrl;
+     std::vector<uint8_t> cachedCertBytes;
+@@ -2557,6 +2570,11 @@ struct MusicFairPlayController::Impl {
+                 if (bagMediaApiHost.length > 0 && bagMediaApiHost.UTF8String) {
+                     cachedBagMediaApiHost = bagMediaApiHost.UTF8String;
+                 }
++                if (!cachedBagCountryCode.empty() || !cachedBagMediaApiHost.empty()) {
++                    std::lock_guard<std::mutex> clk(prefetchCache->mu);
++                    if (!cachedBagCountryCode.empty()) prefetchCache->countryCode = cachedBagCountryCode;
++                    if (!cachedBagMediaApiHost.empty()) prefetchCache->mediaApiHost = cachedBagMediaApiHost;
++                }
+                 if (!cachedBagCertUrl.empty() || !cachedBagEnhancedKsmUrl.empty() || !cachedBagFpsRequestUrl.empty()) {
+                     logLine("ICURLBagProvider resolved fps-cert=" +
+                             describeUrlHostPresence(nsUrlFromStdString(cachedBagCertUrl)) +
+@@ -3481,17 +3499,20 @@ struct MusicFairPlayController::Impl {
+                     if (outErr) *outErr = "dev_token_selector_unavailable";
+                     return false;
+                 }
++                // Always prefer canonical bundle identifier "com.apple.Music": Music's
++                // [ctx clientInfo] carries clientIdentifier="Music", which Apple Media API
++                // Token Service rejects with 404 Client not found (status 40402 / -8200).
+                 id clientInfo = nil;
+-                id ctx = resolveStoreRequestContext(req);
+-                if (ctx && [ctx respondsToSelector:sel_registerName("clientInfo")]) {
+-                    clientInfo = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(ctx, sel_registerName("clientInfo"));
++                Class ciCls = NSClassFromString(@"ICClientInfo");
++                SEL mkSel = sel_registerName("clientInfoForMusicKitRequestWithClientIdentifier:clientVersion:");
++                if (ciCls && [ciCls respondsToSelector:mkSel]) {
++                    clientInfo = reinterpret_cast<id (*)(Class, SEL, id, id)>(objc_msgSend)(
++                        ciCls, mkSel, @"com.apple.Music", @"1");
+                 }
+                 if (!clientInfo) {
+-                    Class ciCls = NSClassFromString(@"ICClientInfo");
+-                    SEL mkSel = sel_registerName("clientInfoForMusicKitRequestWithClientIdentifier:clientVersion:");
+-                    if (ciCls && [ciCls respondsToSelector:mkSel]) {
+-                        clientInfo = reinterpret_cast<id (*)(Class, SEL, id, id)>(objc_msgSend)(
+-                            ciCls, mkSel, @"com.apple.Music", @"1");
++                    id ctx = resolveStoreRequestContext(req);
++                    if (ctx && [ctx respondsToSelector:sel_registerName("clientInfo")]) {
++                        clientInfo = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(ctx, sel_registerName("clientInfo"));
+                     }
+                 }
+                 if (!clientInfo) {
+@@ -3541,6 +3562,11 @@ struct MusicFairPlayController::Impl {
+                 }
+                 cachedDevToken = tok.UTF8String;
+                 cachedDevTokenMono = monotonicNow();
++                {
++                    std::lock_guard<std::mutex> clk(prefetchCache->mu);
++                    prefetchCache->devToken = cachedDevToken;
++                    prefetchCache->devTokenMono = cachedDevTokenMono;
++                }
+                 *outToken = cachedDevToken;
+                 return true;
+             } @catch (NSException *ex) {
+@@ -3555,10 +3581,20 @@ struct MusicFairPlayController::Impl {
+ 
+     bool resolveEnhancedHlsUrl(const FairPlayTrackRequest &req, uint64_t myGen,
+                                std::string *outHlsUrl, std::string *outErr) {
+-        auto it = cachedHlsUrlByAdamId.find(req.adamId);
+-        if (it != cachedHlsUrlByAdamId.end() && !it->second.empty()) {
+-            *outHlsUrl = it->second;
+-            return true;
++        {
++            std::lock_guard<std::mutex> clk(prefetchCache->mu);
++            auto it = prefetchCache->hlsByAdamId.find(req.adamId);
++            if (it != prefetchCache->hlsByAdamId.end() && !it->second.empty()) {
++                *outHlsUrl = it->second;
++                return true;
++            }
++            if (!req.secondaryAdamId.empty()) {
++                auto it2 = prefetchCache->hlsByAdamId.find(req.secondaryAdamId);
++                if (it2 != prefetchCache->hlsByAdamId.end() && !it2->second.empty()) {
++                    *outHlsUrl = it2->second;
++                    return true;
++                }
++            }
+         }
+         populateFpsBagUrlsIfNeeded(req, myGen, /*needMediaApi=*/true);
+         std::string cc = !cachedBagCountryCode.empty() ? cachedBagCountryCode : "us";
+@@ -3633,10 +3669,13 @@ struct MusicFairPlayController::Impl {
+                                            : nil;
+                     if (hlsStr.length > 0 && hlsStr.UTF8String) {
+                         *outHlsUrl = hlsStr.UTF8String;
+-                        if (cachedHlsUrlByAdamId.size() >= 64) {
+-                            cachedHlsUrlByAdamId.clear();
++                        {
++                            std::lock_guard<std::mutex> clk(prefetchCache->mu);
++                            if (prefetchCache->hlsByAdamId.size() >= 64) {
++                                prefetchCache->hlsByAdamId.clear();
++                            }
++                            prefetchCache->hlsByAdamId[req.adamId] = *outHlsUrl;
+                         }
+-                        cachedHlsUrlByAdamId[req.adamId] = *outHlsUrl;
+                         logLine("resolved enhancedHls via amp-api (" + cc + ") for adamId=" + cid);
+                         return true;
+                     }
+@@ -3788,19 +3827,137 @@ struct MusicFairPlayController::Impl {
+         updateSnapshot(desiredPlay ? "playing" : "paused");
+     }
+ 
++    static void startPrefetchHlsTask(NSURLSession *session,
++                                     std::shared_ptr<HlsPrefetchCache> cache,
++                                     std::string cc,
++                                     std::string host,
++                                     std::string devTok,
++                                     std::string cacheKey,
++                                     std::string queryId,
++                                     std::string fallbackId) {
++        std::string apiUrl = "https://" + host + "/v1/catalog/" + cc + "/songs/" + queryId +
++                             "?extend=extendedAssetUrls";
++        NSURL *nsUrl = [NSURL URLWithString:[NSString stringWithUTF8String:apiUrl.c_str()]];
++        if (!nsUrl) {
++            std::lock_guard<std::mutex> clk(cache->mu);
++            cache->inFlight.erase(cacheKey);
++            return;
++        }
++        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:nsUrl];
++        req.HTTPMethod = @"GET";
++        req.timeoutInterval = 8.0;
++        [req setValue:[NSString stringWithUTF8String:("Bearer " + devTok).c_str()]
++            forHTTPHeaderField:@"Authorization"];
++        [req setValue:@"https://music.apple.com" forHTTPHeaderField:@"Origin"];
++        NSURLSessionDataTask *task =
++            [session dataTaskWithRequest:req
++                       completionHandler:^(NSData *data, NSURLResponse *resp, NSError *error) {
++                           bool resolved = false;
++                           NSInteger status = [resp isKindOfClass:[NSHTTPURLResponse class]]
++                                                  ? static_cast<NSHTTPURLResponse *>(resp).statusCode
++                                                  : 0;
++                           if (!error && status >= 200 && status < 300 && data.length > 0) {
++                               id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
++                               NSArray *dataArr = ([parsed isKindOfClass:[NSDictionary class]] &&
++                                                   [parsed[@"data"] isKindOfClass:[NSArray class]])
++                                                      ? parsed[@"data"]
++                                                      : nil;
++                               NSDictionary *item0 =
++                                   (dataArr.count > 0 && [dataArr[0] isKindOfClass:[NSDictionary class]])
++                                       ? dataArr[0]
++                                       : nil;
++                               NSDictionary *attrs = [item0[@"attributes"] isKindOfClass:[NSDictionary class]]
++                                                         ? item0[@"attributes"]
++                                                         : nil;
++                               NSDictionary *extUrls =
++                                   [attrs[@"extendedAssetUrls"] isKindOfClass:[NSDictionary class]]
++                                       ? attrs[@"extendedAssetUrls"]
++                                       : nil;
++                               NSString *hlsStr = [extUrls[@"enhancedHls"] isKindOfClass:[NSString class]]
++                                                      ? extUrls[@"enhancedHls"]
++                                                      : nil;
++                               if (hlsStr.length > 0 && hlsStr.UTF8String) {
++                                   std::lock_guard<std::mutex> clk(cache->mu);
++                                   if (cache->hlsByAdamId.size() >= 64) {
++                                       cache->hlsByAdamId.clear();
++                                   }
++                                   cache->hlsByAdamId[cacheKey] = hlsStr.UTF8String;
++                                   resolved = true;
++                               }
++                           }
++                           if (!resolved && !fallbackId.empty()) {
++                               startPrefetchHlsTask(session, cache, cc, host, devTok,
++                                                    cacheKey, fallbackId, std::string{});
++                               return;
++                           }
++                           std::lock_guard<std::mutex> clk(cache->mu);
++                           cache->inFlight.erase(cacheKey);
++                       }];
++        [task resume];
++    }
++
++    void prefetchEnhancedHlsAsync(const std::string &adamId, const std::string &secondaryAdamId) {
++        if (adamId.empty() || stopEvent.load(std::memory_order_acquire)) {
++            return;
++        }
++        NSURLSession *session = httpSession;
++        if (!session) {
++            return;
++        }
++        std::string cc;
++        std::string host;
++        std::string devTok;
++        {
++            std::lock_guard<std::mutex> clk(prefetchCache->mu);
++            if (prefetchCache->hlsByAdamId.count(adamId) || prefetchCache->inFlight.count(adamId)) {
++                return;
++            }
++            if (prefetchCache->inFlight.size() >= 4) {
++                return;
++            }
++            if (prefetchCache->devToken.empty() || (monotonicNow() - prefetchCache->devTokenMono) >= 3000.0) {
++                return;
++            }
++            cc = !prefetchCache->countryCode.empty() ? prefetchCache->countryCode : "us";
++            host = !prefetchCache->mediaApiHost.empty() ? prefetchCache->mediaApiHost : "amp-api.music.apple.com";
++            devTok = prefetchCache->devToken;
++            prefetchCache->inFlight.insert(adamId);
++        }
++        std::string fallbackId = (secondaryAdamId != adamId) ? secondaryAdamId : std::string{};
++        startPrefetchHlsTask(session, prefetchCache, std::move(cc), std::move(host), std::move(devTok),
++                             adamId, adamId, std::move(fallbackId));
++    }
++
+     void handleCommand(const FpCmd &cmd) {
+         uint64_t curGen = generation.load(std::memory_order_acquire);
+         switch (cmd.op) {
+             case FpCmdOp::Warmup: {
+                 bool avail = probeCoreFpFairPlayAvailable(config.corefpSocketPath, 1.0);
+                 logLine(std::string("warmup corefp kd_fps_decrypt=") + (avail ? "ready" : "unavailable"));
+-                std::lock_guard<std::mutex> lk(stateMu);
+-                snapshot.chromeReady = avail || snapshot.chromeReady || trackLoaded;
+-                // Native FairPlay uses Music.app's in-process ICStoreRequestContext; never clear
+-                // snapshot.authorized = false on a transient CoreFP socket outage or MusicBridge's
+-                // 10s shouldResendLoad recovery would remain permanently disabled.
+-                snapshot.authorized = true;
+-                snapshot.updatedAt = wallNow();
++                {
++                    std::lock_guard<std::mutex> lk(stateMu);
++                    snapshot.chromeReady = avail || snapshot.chromeReady || trackLoaded;
++                    // Native FairPlay uses Music.app's in-process ICStoreRequestContext; never clear
++                    // snapshot.authorized = false on a transient CoreFP socket outage or MusicBridge's
++                    // 10s shouldResendLoad recovery would remain permanently disabled.
++                    snapshot.authorized = true;
++                    snapshot.updatedAt = wallNow();
++                }
++                if (avail && !trackLoaded && !isCancelled(curGen) && !config.disableAudioOutputForTesting) {
++                    FairPlayTrackRequest emptyReq;
++                    populateFpsBagUrlsIfNeeded(emptyReq, curGen, /*needMediaApi=*/true);
++                    std::string tok;
++                    std::string tokErr;
++                    bool gotTok = !isCancelled(curGen) && resolveDeveloperToken(emptyReq, curGen, false, &tok, &tokErr);
++                    std::string certErr;
++                    bool gotMovie = !isCancelled(curGen) && ensureMovieIdSession(emptyReq, curGen, &certErr);
++                    if (!isCancelled(curGen)) {
++                        logLine("warmup prewarm bag=" + std::string(!cachedBagCertUrl.empty() ? "1" : "0") +
++                                " cc=" + (!cachedBagCountryCode.empty() ? cachedBagCountryCode : "none") +
++                                " devTok=" + std::string(gotTok ? "1" : "0") +
++                                " movieSid=" + std::string(gotMovie ? "1" : "0"));
++                    }
++                }
+                 break;
+             }
+             case FpCmdOp::LoadPlay:
+@@ -3983,6 +4140,10 @@ void MusicFairPlayController::warmup() {
+     impl_->submit(std::move(cmd), false);
+ }
+ 
++void MusicFairPlayController::prefetchHls(const std::string &adamId, const std::string &secondaryAdamId) {
++    impl_->prefetchEnhancedHlsAsync(adamId, secondaryAdamId);
++}
++
+ void MusicFairPlayController::loadPlay(const FairPlayTrackRequest &req) {
+     FpCmd cmd;
+     cmd.op = FpCmdOp::LoadPlay;

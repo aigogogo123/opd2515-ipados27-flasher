@@ -1,0 +1,9 @@
+基线：patches/build72/（opd2515-release）
+新增行	删除行	相对路径
+5	1	board/opd2515/package/LegacyDisplayProbe.cpp
+8	0	board/opd2515/package/Opd2515Backlight.cpp
+8	0	board/opd2515/package/Opd2515Backlight.h
+12	0	board/opd2515/package/Opd2515DpuProbe.cpp
+4	0	tests/display_host_test.cpp
+
+共 5 个文件，新增 37 行，删除 1 行，补丁共 105 行。

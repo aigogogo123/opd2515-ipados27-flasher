@@ -1,0 +1,10 @@
+基线：patches/build72/ 叠合 03、04、06
+新增行	删除行	相对路径
+18	4	board/opd2515/package/Opd2515AudioDevice.cpp
+15	0	board/opd2515/package/Opd2515Lpm.cpp
+3	1	board/opd2515/package/Opd2515Lpm.h
+13	5	board/opd2515/package/Opd2515LpmProto.h
+3	1	board/opd2515/package/Opd2515ThermalPower.cpp
+21	0	tests/lpm_host_test.cpp
+
+共 6 个文件，新增 73 行，删除 11 行，补丁共 220 行。

@@ -1,0 +1,342 @@
+diff --git a/board/opd2515/package/Opd2515Bluetooth.c b/board/opd2515/package/Opd2515Bluetooth.c
+index 7272045..9d2869e 100644
+--- a/board/opd2515/package/Opd2515Bluetooth.c
++++ b/board/opd2515/package/Opd2515Bluetooth.c
+@@ -204,7 +204,7 @@ static uint32_t gLastActivityMs = 0u;
+ 
+ /* The UART's interrupt (Opd2515BtIrq.h): default OFF per Hot-Toggle First; enable via `bt irq 3` or boot arg `bt_irq=3`. */
+ static OpdBtIrq gIrq = { .want = OPD_BT_IRQ_USE };
+-static volatile uint32_t gBtDarkScanPauseEn = 0u; /* Stage 3A (3-6): default 0 until on-device validation */
++static volatile uint32_t gBtDarkScanPauseEn = 1u; /* Stage 3A (3-6): live-verified default 1 (runtime toggle via kern.opd2515.bt_dark_scan_pause) */
+ static volatile uint64_t gIrqAt, gIrqLongest, gIrqSpent, gIrqLatest;   /* ticks: when it came, the handler's time, until the worker ran */
+ static uint32_t gIrqGic;       /* what the interrupt controller made of it: bit 0 group 1, 1 open, 2 edge, from 8 on the priority (level: 0xa003) */
+ static uint64_t gIrqRoute;     /* and the processor it goes to */
+diff --git a/board/opd2515/package/Opd2515HwMon.cpp b/board/opd2515/package/Opd2515HwMon.cpp
+index 9ae0dd6..6d67845 100644
+--- a/board/opd2515/package/Opd2515HwMon.cpp
++++ b/board/opd2515/package/Opd2515HwMon.cpp
+@@ -167,6 +167,7 @@ static char                    gDpStatusBuf[384] = {};
+ static char                    gAgxSgenBuf[384] = {};
+ static char                    gFb5cBuf[512] = {};
+ static char                    gDt2wStatusBuf[256] = {};
++static char                    gLpmStatsBuf[1024] = {};
+ static int8_t                  gBootSourceOverride = -1; // -1=unchecked, 0=none, 1=ramdisk, 2=esp
+ static int8_t                  gIdentityFromBootVol = -1; // -1=unchecked, 0=no, 1=yes ("ESP")
+ 
+@@ -213,6 +214,7 @@ static struct sysctl_oid       gOidTouchDt2wIrq = {};
+ static struct sysctl_oid       gOidBtIrq = {};
+ static struct sysctl_oid       gOidBtDarkScanPause = {};
+ static struct sysctl_oid       gOidUsbDarkSuspend = {};
++static struct sysctl_oid       gOidLpmStats = {};
+ 
+ static uint64_t hwmonNowMs() {
+     uint64_t abstime = mach_absolute_time();
+@@ -1176,6 +1178,16 @@ static int sysctlUsbDarkSuspend(struct sysctl_oid *, void *, int, struct sysctl_
+     return (opd2515_usb_set_dark_suspend(val) == 0) ? 0 : EINVAL;
+ }
+ 
++static int sysctlLpmStats(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
++    if (!gHwMonLock) return ENXIO;
++    IOLockLock(gHwMonLock);
++    memset(gLpmStatsBuf, 0, sizeof(gLpmStatsBuf));
++    opd2515_lpm_format_stats(gLpmStatsBuf, sizeof(gLpmStatsBuf));
++    int err = SYSCTL_OUT(req, gLpmStatsBuf, strlen(gLpmStatsBuf) + 1u);
++    IOLockUnlock(gHwMonLock);
++    return err;
++}
++
+ static void registerSysctls() {
+     if (gSysctlRegistered) return;
+     gSysctlRegistered = true;
+@@ -1257,6 +1269,7 @@ static void registerSysctls() {
+     regChild(&gOidBtIrq,       "bt_irq",         kRwInt,  sysctlBtIrq,       "I", "WCN7750 BT UART IRQ mode (0=off, 1=dry, 2=check, 3=active)");
+     regChild(&gOidBtDarkScanPause, "bt_dark_scan_pause", kRwInt, sysctlBtDarkScanPause, "I", "Pause background BLE scan during screen-off sleep unless LE connect is active (0/1)");
+     regChild(&gOidUsbDarkSuspend, "usb_dark_suspend", kRwInt, sysctlUsbDarkSuspend, "I", "Hardware-suspend unplugged DWC3/usbcon PHY & thread at 0 Hz (0/1, keeps GDSC on)");
++    regChild(&gOidLpmStats, "lpm_stats", kRoString, sysctlLpmStats, "A", "Read-only PSCI OSI raw counters and RPMh aosd/cxsd/ddr sleep statistics");
+ }
+ 
+ static void registerBuiltins() {
+diff --git a/board/opd2515/package/Opd2515Lpm.cpp b/board/opd2515/package/Opd2515Lpm.cpp
+index 97ca3d7..a244c0a 100644
+--- a/board/opd2515/package/Opd2515Lpm.cpp
++++ b/board/opd2515/package/Opd2515Lpm.cpp
+@@ -14,6 +14,7 @@
+ #include <IOKit/IOLocks.h>
+ #include <kern/clock.h>
+ #include <kern/thread_call.h>
++#include <pexpert/pexpert.h>
+ #include <stdint.h>
+ #include <string.h>
+ 
+@@ -26,6 +27,7 @@ int      opd2515_psci_idle_set_mode(uint32_t mode);
+ void opd2515_psci_idle_get_stats(uint64_t *wfi_cnt, uint64_t *c4_cnt, uint64_t *cl5_cnt, uint64_t *ss3_cnt,
+                                  uint64_t *wfi_ns, uint64_t *c4_ns, uint64_t *cl5_ns, uint64_t *ss3_ns,
+                                  uint64_t *fails, uint64_t *ui_skips, int32_t *last_err, uint32_t *osi);
++extern volatile unsigned int opd2515_prime_sleep_park_enable;
+ extern volatile unsigned int opd2515_prime_sleep_park;
+ }
+ 
+@@ -179,12 +181,89 @@ int cmdLpm(const char *line) {
+ extern "C" void opd2515_lpm_init(void) {
+     if (gLpm.inited) return;
+     gLpm.inited   = true;
++    // Stage 3A: live-verified default 1 for Prime cluster dark sleep park (boot-arg override: prime-sleep-park=0).
++    uint32_t primeParkArg = 1u;
++    (void)PE_parse_boot_argn("prime-sleep-park", &primeParkArg, sizeof(primeParkArg));
++    __atomic_store_n(&opd2515_prime_sleep_park_enable, primeParkArg ? 1u : 0u, __ATOMIC_RELEASE);
+     gLpm.idleLock = IOLockAlloc();
+     gLpm.workCall = thread_call_allocate(onWork, nullptr);
+     if (!gLpm.workCall) return;
+     sm8845_usbcon_register_cmd(cmdLpm);
+ }
+ 
++extern "C" __attribute__((noinline))
++void opd2515_lpm_format_stats(char *buf, size_t cap) {
++    if (!buf || cap < 32u) return;
++    uint64_t wfiC = 0, c4C = 0, cl5C = 0, ss3C = 0;
++    uint64_t wfiNs = 0, c4Ns = 0, cl5Ns = 0, ss3Ns = 0, fails = 0, uiSk = 0;
++    uint64_t cl5Den = 0, ss3Den = 0, c4Fb = 0;
++    uint32_t osi = 0;
++    int32_t lastErr = 0;
++    opd2515_psci_idle_get_stats(&wfiC, &c4C, &cl5C, &ss3C, &wfiNs, &c4Ns, &cl5Ns, &ss3Ns,
++                                &fails, &uiSk, &lastErr, &osi);
++    opd2515_psci_idle_get_ext(&cl5Den, &ss3Den, &c4Fb, nullptr, nullptr, nullptr);
++    int off = snprintf(
++        buf, cap,
++        "psci(m=%u osi=%u slp=%u grid=%u wfi=%llu/%llums c4=%llu/%llums cl5=%llu/%llums ss3=%llu/%llums den=%llu/%llu fb=%llu ui=%llu fail=%llu err=%d)",
++        opd2515_psci_idle_get_mode(), osi,
++        __atomic_load_n(&gLpm.sleeping, __ATOMIC_ACQUIRE),
++        __atomic_load_n(&gLpm.gridMs, __ATOMIC_ACQUIRE),
++        (unsigned long long)wfiC, (unsigned long long)(wfiNs / 1000000ULL),
++        (unsigned long long)c4C,  (unsigned long long)(c4Ns  / 1000000ULL),
++        (unsigned long long)cl5C, (unsigned long long)(cl5Ns / 1000000ULL),
++        (unsigned long long)ss3C, (unsigned long long)(ss3Ns / 1000000ULL),
++        (unsigned long long)cl5Den, (unsigned long long)ss3Den,
++        (unsigned long long)c4Fb, (unsigned long long)uiSk,
++        (unsigned long long)fails, lastErr);
++    if (off < 0 || static_cast<size_t>(off) + 32u >= cap) return;
++
++    IODeviceMemory *mem = IODeviceMemory::withRange(kRpmhStatsPhys, kRpmhStatsSize);
++    if (!mem) return;
++    IOMemoryMap *map = mem->map(static_cast<IOOptionBits>(kIOMapReadOnly) | static_cast<IOOptionBits>(kIOMapInhibitCache));
++    mem->release();
++    if (!map) return;
++    volatile uint8_t *va = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
++
++    int n = snprintf(buf + off, cap - static_cast<size_t>(off), " rpmh(aoss=0x%x", lpmRd32(va, 0x040u));
++    if (n > 0) off += n;
++    for (uint32_t ro = 0x048u; ro < 0x0a8u && static_cast<size_t>(off) + 32u < cap; ro += 0x20u) {
++        const uint32_t st = lpmRd32(va, ro);
++        if (!isPrintable4cc(st)) continue;
++        const uint32_t cnt = lpmRd32(va, ro + 0x04u);
++        const uint64_t acc = static_cast<uint64_t>(lpmRd32(va, ro + 0x18u)) |
++                             (static_cast<uint64_t>(lpmRd32(va, ro + 0x1cu)) << 32);
++        char tag[5] = {
++            static_cast<char>((st >> 0) & 0xffu), static_cast<char>((st >> 8) & 0xffu),
++            static_cast<char>((st >> 16) & 0xffu), static_cast<char>((st >> 24) & 0xffu), '\0',
++        };
++        n = snprintf(buf + off, cap - static_cast<size_t>(off), " %s=%u/%llums",
++                     tag, cnt, (unsigned long long)qtimerTicksToMs(acc));
++        if (n > 0) off += n;
++    }
++    if (static_cast<size_t>(off) + 12u < cap) {
++        n = snprintf(buf + off, cap - static_cast<size_t>(off), ") ddr=[");
++        if (n > 0) off += n;
++    }
++    bool firstDdr = true;
++    for (uint32_t ro = 0x100u; ro < 0x200u && static_cast<size_t>(off) + 32u < cap; ro += 0x10u) {
++        const uint32_t w0  = lpmRd32(va, ro);
++        const uint32_t cnt = lpmRd32(va, ro + 0x04u);
++        if (w0 == 0u && cnt == 0u) continue;
++        const uint32_t mhz = w0 >> 16;
++        const uint64_t acc = static_cast<uint64_t>(lpmRd32(va, ro + 0x08u)) |
++                             (static_cast<uint64_t>(lpmRd32(va, ro + 0x0cu)) << 32);
++        n = snprintf(buf + off, cap - static_cast<size_t>(off), "%s%u:%u/%llums",
++                     firstDdr ? "" : " ", mhz, cnt, (unsigned long long)qtimerTicksToMs(acc));
++        firstDdr = false;
++        if (n > 0) off += n;
++    }
++    if (static_cast<size_t>(off) + 2u < cap) {
++        buf[off++] = ']';
++        buf[off] = '\0';
++    }
++    map->release();
++}
++
+ extern "C" void opd2515_lpm_set_sleeping(int sleeping) {
+     __atomic_store_n(&gLpm.sleeping, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
+     opd2515_usb_set_screen_off(sleeping ? 1 : 0);
+diff --git a/board/opd2515/package/Opd2515Lpm.h b/board/opd2515/package/Opd2515Lpm.h
+index f352d52..aa63d55 100644
+--- a/board/opd2515/package/Opd2515Lpm.h
++++ b/board/opd2515/package/Opd2515Lpm.h
+@@ -3,6 +3,7 @@
+ #ifndef OPD2515_LPM_H
+ #define OPD2515_LPM_H
+ 
++#include <stddef.h>
+ #include <stdint.h>
+ 
+ #ifdef __cplusplus
+@@ -12,6 +13,9 @@ extern "C" {
+ // Register `lpm` serial console commands (zero boot-time MMIO reads or writes).
+ void opd2515_lpm_init(void);
+ 
++// Format read-only PSCI OSI idle + RPMh sleep-stats (aosd/cxsd/ddr) snapshot into buf.
++void opd2515_lpm_format_stats(char *buf, size_t cap);
++
+ // Global sleep-window hint used to back off periodic kernel timers (govThread, Buttons).
+ void opd2515_lpm_set_sleeping(int sleeping);
+ int  opd2515_lpm_is_sleeping(void);
+diff --git a/board/opd2515/package/Opd2515LpmProto.h b/board/opd2515/package/Opd2515LpmProto.h
+index 486f290..1b441ae 100644
+--- a/board/opd2515/package/Opd2515LpmProto.h
++++ b/board/opd2515/package/Opd2515LpmProto.h
+@@ -159,7 +159,18 @@ struct QuietState {
+ // off: the screen is off. Turning it on or off counts as input.
+ static inline uint32_t quietStep(QuietState &st, uint64_t nowMs, uint32_t mode, uint32_t busiestPm, bool uiBusy, bool off) {
+     const bool steadyDark = st.init && st.off && off;
+-    st.avgPm = (st.avgPm * 15u + (busiestPm > 1000u ? 1000u : busiestPm) + 8u) / 16u;
++    const uint32_t clamped = busiestPm > 1000u ? 1000u : busiestPm;
++    if (off) {
++        // Screen-off governor ticks at ~3000 ms (250x slower than lit 12 ms), so a 16-sample
++        // EWMA takes >60 s to decay from pre-sleep lit activity. Snap directly while decaying
++        // into dark quiet, and use an 8-sample EWMA once already dark-quiet so a single
++        // transient background spike does not collapse the 80 ms wakeup grid.
++        st.avgPm = (steadyDark && st.avgPm < kQuietAvgPm)
++            ? (st.avgPm * 7u + clamped + 4u) / 8u
++            : clamped;
++    } else {
++        st.avgPm = (st.avgPm * 15u + clamped + 8u) / 16u;
++    }
+     if (!st.init || uiBusy || off != st.off) st.uiMs = nowMs;
+     // In steady screen-off (3 s governor cadence), ignore a single brief busy-core spike so
+     // background housekeeping does not collapse the dark wakeup grid for 3 full seconds.
+diff --git a/board/opd2515/package/Opd2515Rproc.cpp b/board/opd2515/package/Opd2515Rproc.cpp
+index 158c24d..d2d64e7 100644
+--- a/board/opd2515/package/Opd2515Rproc.cpp
++++ b/board/opd2515/package/Opd2515Rproc.cpp
+@@ -1867,7 +1867,7 @@ bool gAudEverStarted = false;
+ bool gAudSleepPoweredDown = false;
+ volatile uint32_t gAudSleeping = 0;
+ volatile uint32_t gAudSleepResetPending = 0;
+-volatile uint32_t gAudSleepPdEnable = 0u; // Stage 3A (3-2): default 0 until on-device sysctl validation
++volatile uint32_t gAudSleepPdEnable = 1u; // Stage 3A (3-2): live-verified default 1 (runtime toggle via kern.opd2515.audio_sleep_pd)
+ volatile uint32_t gAudSleepPdActive = 0u;
+ 
+ static inline uint32_t effectiveMicState() {
+diff --git a/board/opd2515/package/Opd2515ThermalPower.cpp b/board/opd2515/package/Opd2515ThermalPower.cpp
+index 298efed..efc2b67 100644
+--- a/board/opd2515/package/Opd2515ThermalPower.cpp
++++ b/board/opd2515/package/Opd2515ThermalPower.cpp
+@@ -765,12 +765,14 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
+         const uint32_t effCurK = (sleepMc != 0u && curK == 0u) ? kDdrCpuCfg.lowKbps : curK;
+         if (ddrSleepCheck(slpCfg, gDdr.sleepSt, true, gDdr.autoSt.state, effCurK, curAcv) == kDdrSleepDownshift &&
+             ddrEnsureProbed() && gDdr.voteLock) {
++            bool retryRedrop = false;
+             IOLockLock(gDdr.voteLock);
+             __atomic_store_n(&gDdr.downshifting, 1u, __ATOMIC_SEQ_CST);
+-            const uint64_t ufsOps = sm8845_ufs_get_io_ops();
+-            const bool ufsBusyNow = (sm8845_ufs_get_inflight() != 0u) ||
+-                                    (ufsOps != gDdr.lastUfsOps);
+-            gDdr.lastUfsOps = ufsOps;
++            gDdr.lastUfsOps = sm8845_ufs_get_io_ops();
++            // Screen-off redrop guard: check ONLY live UFS DMA inflight (not delta ufsOps over the
++            // 3 s dark tick or the very op that triggered ufsPreReadDdrBoost), so a single background
++            // write cannot strand DDR at 16.5 GB/s + ACV for minutes during sleep.
++            const bool ufsBusyNow = (sm8845_ufs_get_inflight() != 0u);
+             if (!ufsBusyNow) {
+                 bool ok = true;
+                 bool droppedDdr = false;
+@@ -799,9 +801,17 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
+                     }
+                 }
+                 ddrSleepCommit(gDdr.sleepSt, gDdr.autoSt, droppedDdr, ok);
++            } else {
++                __atomic_store_n(&gDdrSleepRedrop, 1u, __ATOMIC_RELEASE);
++                retryRedrop = true;
+             }
+             __atomic_store_n(&gDdr.downshifting, 0u, __ATOMIC_SEQ_CST);
+             IOLockUnlock(gDdr.voteLock);
++            if (retryRedrop && gDdrSleepRedropCall && opd2515_lpm_is_sleeping()) {
++                uint64_t dl = 0ULL;
++                clock_interval_to_deadline(150u, kMillisecondScale, &dl);
++                (void)thread_call_enter_delayed(gDdrSleepRedropCall, dl);
++            }
+         }
+         return;
+     }
+diff --git a/board/opd2515/package/Opd2515Usb.cpp b/board/opd2515/package/Opd2515Usb.cpp
+index ddb065c..9f0b72b 100644
+--- a/board/opd2515/package/Opd2515Usb.cpp
++++ b/board/opd2515/package/Opd2515Usb.cpp
+@@ -2445,7 +2445,7 @@ extern "C" void opd2515_usb_init(void) {
+     gUsb.vbusMa            = kOtgVbusDefaultMa;
+     gUsb.vbusLimitSec      = kOtgVbusDefaultLimitS;
+     otgCidArbInit(&gUsb.cidArb);
+-    __atomic_store_n(&gUsb.darkSuspendEnable, 0u, __ATOMIC_RELEASE);
++    __atomic_store_n(&gUsb.darkSuspendEnable, 1u, __ATOMIC_RELEASE);
+     gUsb.lock         = IOLockAlloc();
+     gUsb.workCall     = thread_call_allocate(onWork, nullptr);
+     gUsb.tickCall     = thread_call_allocate(onTick, nullptr);
+diff --git a/board/opd2515/package/Opd2515Wifi.cpp b/board/opd2515/package/Opd2515Wifi.cpp
+index 2fea736..069e95a 100644
+--- a/board/opd2515/package/Opd2515Wifi.cpp
++++ b/board/opd2515/package/Opd2515Wifi.cpp
+@@ -486,7 +486,7 @@ struct WifiCtrlState {
+     volatile uint32_t staPsInactDarkMs = 100u; // ms inactivity before PS sleep while display OFF (Stage 3A: 200->100ms)
+     volatile uint8_t  pendStaPsOp = 0u; // 0=none, 1=off, 2=on (serialized on wifiWorkerLoop)
+     volatile uint8_t  displayOn = 1u;
+-    volatile uint32_t darkPsEnable = 0u; // Stage 3A (3-3): streaming-safe dark NSS 1x1 + IDLE_PS_CONFIG (default 0 until on-device sysctl validation)
++    volatile uint32_t darkPsEnable = 1u; // Stage 3A (3-3): live-verified default 1 (runtime toggle via kern.opd2515.wifi_dark_ps)
+     volatile uint32_t en0UnicastPktCount = 0u;
+     opd2515_wmi::WifiDarkPsState darkPs = {};
+     uint32_t          txSinceReap = 0u;
+@@ -6649,6 +6649,18 @@ void opd2515_wifi_format_diag(char *buf, uint32_t bufCap) {
+         gWifi.vdevStopTimeoutCnt, gWifi.peerDelTimeoutCnt, gWifi.scanStopSentCnt,
+         gWifi.mgmtOffChanBleed);
+     if (off < 0 || static_cast<uint32_t>(off) >= bufCap) return;
++    {
++        int dn = snprintf(buf + off, bufCap - static_cast<uint32_t>(off),
++                          " dps=%u/%u/%u/%u/%u/%u",
++                          __atomic_load_n(&gWifi.darkPsEnable, __ATOMIC_ACQUIRE) ? 1u : 0u,
++                          gWifi.darkPs.nss1x1 ? 1u : 0u,
++                          gWifi.darkPs.idlePsOn ? 1u : 0u,
++                          gWifi.darkPs.nssDownCount,
++                          gWifi.darkPs.nssUpCount,
++                          gWifi.darkPs.wmiFailCount);
++        if (dn > 0) off += dn;
++        if (static_cast<uint32_t>(off) >= bufCap) return;
++    }
+ 
+     uint32_t total = gWifi.diagRing.nextSeq;
+     uint32_t show = total < 4u ? total : 4u;
+diff --git a/tests/lpm_host_test.cpp b/tests/lpm_host_test.cpp
+index 0cb2d8c..defbf28 100644
+--- a/tests/lpm_host_test.cpp
++++ b/tests/lpm_host_test.cpp
+@@ -104,8 +104,23 @@ static void testQuietGrid() {
+     CHECK(kGridOffMs == 80u);
+     CHECK(kQuietDarkStaleMs == 10000u);
+     CHECK(quietStep(st, t + 6000u, 2u, 950u, false, true) == kGridOffMs);
++    // Sustained 2nd consecutive busy dark tick exits grid, then 1 quiet dark tick restores it immediately
++    CHECK(quietStep(st, t + 9000u, 2u, 950u, false, true) == 0u);
++    CHECK(quietStep(st, t + 12000u, 2u, 40u, false, true) == kGridOffMs);
+     // Screen wake exits grid immediately
+-    CHECK(quietStep(st, t + 6012u, 2u, 50u, false, false) == 0u);
++    CHECK(quietStep(st, t + 12012u, 2u, 50u, false, false) == 0u);
++
++    // Regression (Bug A): locking immediately after heavy lit UI (avgPm=1000) must engage
++    // kGridOffMs on the very first quiet 3 s dark tick, not after 22 ticks (>66 s).
++    QuietState hot = {};
++    uint64_t ht = 10000u;
++    for (int i = 0; i < 128; ++i) {
++        ht += 12u;
++        CHECK(quietStep(hot, ht, 2u, 1000u, true, false) == 0u);
++    }
++    CHECK(hot.avgPm >= 990u);
++    CHECK(quietStep(hot, ht + 12u, 2u, 600u, false, true) == 0u);
++    CHECK(quietStep(hot, ht + 3012u, 2u, 40u, false, true) == kGridOffMs);
+ }
+ 
+ static void testPsciIdleModeArbiter() {

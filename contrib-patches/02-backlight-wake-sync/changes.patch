@@ -1,0 +1,105 @@
+diff --git a/board/opd2515/package/LegacyDisplayProbe.cpp b/board/opd2515/package/LegacyDisplayProbe.cpp
+index 0880143..2bc331d 100644
+--- a/board/opd2515/package/LegacyDisplayProbe.cpp
++++ b/board/opd2515/package/LegacyDisplayProbe.cpp
+@@ -438,7 +438,11 @@ static volatile uint32_t gLastObservedVsyncHz = 0u;
+ void native_legacy_vsync_observed(unsigned event, unsigned hz) {
+     if (event < 6) native_legacy_vsync_events[event] = native_legacy_vsync_events[event] + 1;
+     native_legacy_vsync_hz = hz;
+-    if (hz >= 24u && hz <= 240u) {
++    // Arm the unconditional OS mode-switch backlight guard ONLY on non-tick rate reconfigurations
++    // (event 4/5: startVsync / getRefreshAttributes), never on event 0/1/2/3 live 60<->120 Hz
++    // policy VRR ticks/arms/stops (where event 2 reports liveHz=60 on idle/sleep and event 0
++    // reports vsyncHz=120 on wake, which would spuriously block CoreBrightness wake fades).
++    if ((event == 4u || event == 5u) && hz >= 24u && hz <= 240u) {
+         const uint32_t prevHz = __atomic_load_n(&gLastObservedVsyncHz, __ATOMIC_RELAXED);
+         if (prevHz != hz) {
+             const uint32_t oldHz = __atomic_exchange_n(&gLastObservedVsyncHz, hz, __ATOMIC_ACQ_REL);
+diff --git a/board/opd2515/package/Opd2515Backlight.cpp b/board/opd2515/package/Opd2515Backlight.cpp
+index efc81ea..7d5f139 100644
+--- a/board/opd2515/package/Opd2515Backlight.cpp
++++ b/board/opd2515/package/Opd2515Backlight.cpp
+@@ -177,6 +177,14 @@ public:
+                 const uint32_t targetDbv = physDbvFromSlider(sv);
+                 const uint32_t pct = pctFromPhysDbv(targetDbv);
+                 const bool blanked = (opd2515_dpu_is_backlight_blanked() != 0);
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++                constexpr bool kIsMacOsSlider = true;
++#else
++                constexpr bool kIsMacOsSlider = false;
++#endif
++                if (shouldIgnoreZeroSliderWhileBlanked(kIsMacOsSlider, sv, blanked)) {
++                    return kIOReturnSuccess;
++                }
+                 const bool wasOff = __atomic_exchange_n(&gWasScreenOff, false, __ATOMIC_ACQ_REL);
+                 if (blanked || wasOff) {
+                     recordDisplayOnTimestamp(this);
+diff --git a/board/opd2515/package/Opd2515Backlight.h b/board/opd2515/package/Opd2515Backlight.h
+index 75990c4..3ba839c 100644
+--- a/board/opd2515/package/Opd2515Backlight.h
++++ b/board/opd2515/package/Opd2515Backlight.h
+@@ -275,4 +275,12 @@ constexpr uint32_t wakeMicroRampStepDbv(uint32_t targetDbv, uint32_t stepIdx, ui
+ constexpr bool shouldBlankOnZeroNits(bool isMacOs, bool isNitsProp, uint32_t raw) {
+     return !isMacOs && isNitsProp && (raw == 0u);
+ }
++
++// Immediately after iPadOS CoreBrightness writes brightness-nits=0 (Factor=0 fade-out),
++// it also sends DisplayBrightnessSliderPosition=0 before display power-off completes.
++// Ignore slider==0 while already blanked on iPadOS so we neither flash DBV=80 right before
++// DCS_DISPOFF(0x28) nor overwrite gBlSavedDbv with the 1% minimum floor.
++constexpr bool shouldIgnoreZeroSliderWhileBlanked(bool isMacOs, uint32_t sliderVal, bool blanked) {
++    return !isMacOs && sliderVal == 0u && blanked;
++}
+ }
+diff --git a/board/opd2515/package/Opd2515DpuProbe.cpp b/board/opd2515/package/Opd2515DpuProbe.cpp
+index a321bf0..dfd9970 100644
+--- a/board/opd2515/package/Opd2515DpuProbe.cpp
++++ b/board/opd2515/package/Opd2515DpuProbe.cpp
+@@ -1447,6 +1447,10 @@ void runDsiPanelSleep(bool sleepIn) {
+ #else
+         constexpr bool kIsMacOs = false;
+ #endif
++        // Clear any stale #402 fps-switch guard before resuming panel output so a wake fade
++        // from CoreBrightness can never be blocked by a pre-sleep refresh-rate transition.
++        __atomic_store_n(&gFpsGuardOrigin, opd2515_dispidle::kFpsGuardNone, __ATOMIC_RELEASE);
++        __atomic_store_n(&gFpsSwitchBlGuardUntil, 0ULL, __ATOMIC_RELEASE);
+         const uint32_t wakeSeq = __atomic_add_fetch(&gWakeSeq, 1u, __ATOMIC_ACQ_REL);
+         const bool hostWrote = (__atomic_load_n(&gWakeHostBlWritten, __ATOMIC_ACQUIRE) != 0u);
+         const uint32_t hostDbv = __atomic_load_n(&gWakePendingDbv, __ATOMIC_ACQUIRE);
+@@ -2560,6 +2564,13 @@ void opd2515_dpu_step_backlight(int deltaPct) {
+     requestBacklight(__atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE) + deltaPct, true);
+ }
+ static bool dpuCheckFpsSwitchBlGuard(uint32_t requestedDbv) {
++#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
++    // GuangYiDing#402 suppresses macOS corebrightnessd's transient ~200-nit SDR reset on
++    // 60<->120 Hz mode switches. iPadOS 27 backboardd/CoreBrightness has no such glitch and
++    // drives smooth wake/boot/AABC ramps that must never be dropped during VRR transitions.
++    (void)requestedDbv;
++    return false;
++#else
+     if (opd2515_buttons_is_screen_off() || __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE) == 0u) {
+         return false; // never suppress a wake-from-sleep/blank brightness write
+     }
+@@ -2575,6 +2586,7 @@ static bool dpuCheckFpsSwitchBlGuard(uint32_t requestedDbv) {
+     }
+     opd2515_backlight_publish_dbv(curDbv);
+     return true;
++#endif
+ }
+ void opd2515_dpu_set_backlight_pct(int pct) {
+     const uint32_t dbv = opd2515_bl::physDbvFromPct(pct);
+diff --git a/tests/display_host_test.cpp b/tests/display_host_test.cpp
+index 04ab7e4..3c31255 100644
+--- a/tests/display_host_test.cpp
++++ b/tests/display_host_test.cpp
+@@ -681,6 +681,10 @@ static void testWakeBacklightAntiFlashPolicy() {
+     assert(shouldBlankOnZeroNits(false, true, 4u << 16) == false); // iPadOS min slider (4 nits) -> never blank!
+     assert(shouldBlankOnZeroNits(true, true, 0u) == false);   // macOS nits=0 -> stays 4-nit floor
+     assert(shouldBlankOnZeroNits(true, false, 0u) == false);  // macOS slider=0 -> stays 4-nit floor
++    assert(shouldIgnoreZeroSliderWhileBlanked(false, 0u, true) == true);   // iPadOS sleep-tail SliderPosition=0
++    assert(shouldIgnoreZeroSliderWhileBlanked(false, 0u, false) == false); // iPadOS awake slider dragged to 0% -> 4-nit floor
++    assert(shouldIgnoreZeroSliderWhileBlanked(false, 1u, true) == false);  // iPadOS nonzero slider wakes display
++    assert(shouldIgnoreZeroSliderWhileBlanked(true, 0u, true) == false);   // macOS keeps existing unblank behavior
+ }
+ 
+ static void test_disp_idle_fsm() {

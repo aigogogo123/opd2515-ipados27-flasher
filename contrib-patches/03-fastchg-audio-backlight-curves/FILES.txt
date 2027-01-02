@@ -1,0 +1,15 @@
+基线：patches/build72/（opd2515-release）
+新增行	删除行	相对路径
+27	9	board/opd2515/package/Opd2515AudioDevice.cpp
+33	6	board/opd2515/package/Opd2515AudioVolume.h
+30	1	board/opd2515/package/Opd2515AuxProto.h
+6	4	board/opd2515/package/Opd2515Backlight.h
+51	22	board/opd2515/package/Opd2515FastChg.cpp
+49	9	board/opd2515/package/Opd2515FastChgProto.h
+15	2	board/opd2515/package/Opd2515ThermalPower.cpp
+3	2	tests/audio_host_test.cpp
+19	0	tests/aux_host_test.cpp
+9	6	tests/display_host_test.cpp
+42	6	tests/fastchg_host_test.cpp
+
+共 11 个文件，新增 284 行，删除 67 行，补丁共 741 行。

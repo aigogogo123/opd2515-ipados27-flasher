@@ -1,0 +1,1637 @@
+diff --git a/board/opd2515/tools/esp-flash/esp_block_sync.c b/board/opd2515/tools/esp-flash/esp_block_sync.c
+new file mode 100644
+index 0000000..3ab226b
+--- /dev/null
++++ b/board/opd2515/tools/esp-flash/esp_block_sync.c
+@@ -0,0 +1,870 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ * OPD2515 iPadOS 27 In-Place ESP (`p17 unixnu_esp`) Block Sync Helper.
++ *
++ * Runs on iPadOS 27 (arm64e, entitled with disk-device-access) OR compiled on
++ * macOS host (`-DESP_HOST_VERIFY`) for offline FAT32 image verification using
++ * the exact same read-only FatVolume.c parser used by OPD2515 firmware/drivers.
++ *
++ * Subcommands (tablet):
++ *   probe <dev>
++ *   pull  <dev> <host_ip> <port> <token_hex> <chunk_csv_or_all>
++ *   apply <dev> <host_ip> <port> <token_hex> <delta_sha256_hex> <lease_sec>
++ *
++ * Subcommands (macOS host with -DESP_HOST_VERIFY):
++ *   verify-image <img_path>
++ */
++#include <CommonCrypto/CommonDigest.h>
++#include <arpa/inet.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <signal.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/sysctl.h>
++#include <unistd.h>
++
++#ifndef DKIOCGETBLOCKSIZE
++#define DKIOCGETBLOCKSIZE     _IOR('d', 24, uint32_t)
++#endif
++#ifndef DKIOCGETBLOCKCOUNT
++#define DKIOCGETBLOCKCOUNT    _IOR('d', 25, uint64_t)
++#endif
++#ifndef DKIOCSYNCHRONIZECACHE
++#define DKIOCSYNCHRONIZECACHE _IO('d', 22)
++#endif
++
++#include "FatVolume.h"
++#include "FatVolume.c"
++
++#define ESP_EXPECTED_BLK_SIZE   4096u
++#define ESP_EXPECTED_BLK_COUNT  131072ull
++#define ESP_EXPECTED_BYTES      (ESP_EXPECTED_BLK_COUNT * (uint64_t)ESP_EXPECTED_BLK_SIZE)
++#define ESP_CHUNK_BYTES         (1024u * 1024u)
++#define ESP_NUM_CHUNKS          512u
++#define ESP_MAX_IO_BLOCKS       64u
++#define DELTA_BARRIER_LBA       0xFFFFFFFFu
++#define DELTA_TMP_PATH          "/private/var/tmp/opd_esp_delta.bin"
++
++struct DevCtx {
++    int fd;
++    uint32_t blk_sz;
++    uint64_t total_bytes;
++};
++
++struct BpbInfo {
++    uint16_t byts_per_sec;
++    uint8_t sec_per_clus;
++    uint16_t rsvd_sec_cnt;
++    uint8_t num_fats;
++    uint32_t fat_sz32;
++    uint32_t data_start_lba;
++    uint16_t sig;
++    char sha256[65];
++};
++
++static const char *const kKeyFiles[] = {
++    "EFI/UniXNU/IDENTITY.BIN",
++    "EFI/UniXNU/unixnu.toml",
++    "EFI/UniXNU/Payloads/kernel-stable.macho",
++    "EFI/UniXNU/Payloads/kernel-stable.macho.adt",
++    "EFI/UniXNU/Payloads/kernel-stable.macho.gpuaddon",
++    "EFI/UniXNU/Payloads/kernel-stable.macho.trustcache",
++    "EFI/UniXNU/Payloads/kernel-stable.macho.vroot",
++    "EFI/UniXNU/Payloads/kernel-next.macho",
++    "EFI/UniXNU/Payloads/kernel-next.macho.adt",
++    "EFI/UniXNU/Payloads/kernel-next.macho.gpuaddon",
++    "EFI/UniXNU/Payloads/kernel-next.macho.trustcache",
++    "EFI/UniXNU/Payloads/kernel-next.macho.vroot",
++};
++#define NUM_KEY_FILES (sizeof(kKeyFiles) / sizeof(kKeyFiles[0]))
++
++static void hex_encode(const uint8_t *in, size_t len, char *out) {
++    static const char kHex[] = "0123456789abcdef";
++    for (size_t i = 0; i < len; ++i) {
++        out[i * 2] = kHex[(in[i] >> 4) & 0xF];
++        out[i * 2 + 1] = kHex[in[i] & 0xF];
++    }
++    out[len * 2] = '\0';
++}
++
++#ifndef ESP_HOST_VERIFY
++static int hex_decode(const char *hex, uint8_t *out, size_t out_len) {
++    if (strlen(hex) != out_len * 2) return -1;
++    for (size_t i = 0; i < out_len; ++i) {
++        unsigned int hi = 0, lo = 0;
++        char c0 = hex[i * 2], c1 = hex[i * 2 + 1];
++        if (c0 >= '0' && c0 <= '9') hi = (unsigned)(c0 - '0');
++        else if (c0 >= 'a' && c0 <= 'f') hi = (unsigned)(c0 - 'a' + 10);
++        else if (c0 >= 'A' && c0 <= 'F') hi = (unsigned)(c0 - 'A' + 10);
++        else return -1;
++        if (c1 >= '0' && c1 <= '9') lo = (unsigned)(c1 - '0');
++        else if (c1 >= 'a' && c1 <= 'f') lo = (unsigned)(c1 - 'a' + 10);
++        else if (c1 >= 'A' && c1 <= 'F') lo = (unsigned)(c1 - 'A' + 10);
++        else return -1;
++        out[i] = (uint8_t)((hi << 4) | lo);
++    }
++    return 0;
++}
++#endif
++
++static int pread_full(int fd, void *buf, size_t len, off_t off) {
++    uint8_t *p = (uint8_t *)buf;
++    size_t done = 0;
++    while (done < len) {
++        ssize_t n = pread(fd, p + done, len - done, off + (off_t)done);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            return -1;
++        }
++        if (n == 0) return -1;
++        done += (size_t)n;
++    }
++    return 0;
++}
++
++#ifndef ESP_HOST_VERIFY
++static int pwrite_full(int fd, const void *buf, size_t len, off_t off) {
++    const uint8_t *p = (const uint8_t *)buf;
++    size_t done = 0;
++    while (done < len) {
++        ssize_t n = pwrite(fd, p + done, len - done, off + (off_t)done);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            return -1;
++        }
++        if (n == 0) return -1;
++        done += (size_t)n;
++    }
++    return 0;
++}
++
++static int read_full_fd(int fd, void *buf, size_t len) {
++    uint8_t *p = (uint8_t *)buf;
++    size_t done = 0;
++    while (done < len) {
++        ssize_t n = read(fd, p + done, len - done);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            return -1;
++        }
++        if (n == 0) return -1;
++        done += (size_t)n;
++    }
++    return 0;
++}
++
++static int write_full_fd(int fd, const void *buf, size_t len) {
++    const uint8_t *p = (const uint8_t *)buf;
++    size_t done = 0;
++    while (done < len) {
++        ssize_t n = write(fd, p + done, len - done);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            return -1;
++        }
++        if (n == 0) return -1;
++        done += (size_t)n;
++    }
++    return 0;
++}
++#endif
++
++static int dev_read(void *ctx, uint64_t offset, void *to, size_t length) {
++    struct DevCtx *d = (struct DevCtx *)ctx;
++    if (offset > d->total_bytes || length > d->total_bytes - offset) return -1;
++    uint8_t *dst = (uint8_t *)to;
++    uint32_t bs = d->blk_sz;
++    uint8_t *tmp = (uint8_t *)malloc((size_t)bs * ESP_MAX_IO_BLOCKS);
++    if (!tmp) return -1;
++    size_t done = 0;
++    while (done < length) {
++        uint64_t pos = offset + done;
++        uint64_t aligned = (pos / bs) * bs;
++        size_t head = (size_t)(pos - aligned);
++        size_t want = length - done;
++        size_t nblks = (head + want + bs - 1) / bs;
++        if (nblks > ESP_MAX_IO_BLOCKS) nblks = ESP_MAX_IO_BLOCKS;
++        size_t rbytes = nblks * bs;
++        if (aligned + rbytes > d->total_bytes) rbytes = (size_t)(d->total_bytes - aligned);
++        if (pread_full(d->fd, tmp, rbytes, (off_t)aligned) != 0) {
++            free(tmp);
++            return -1;
++        }
++        size_t avail = rbytes - head;
++        if (avail > want) avail = want;
++        memcpy(dst + done, tmp + head, avail);
++        done += avail;
++    }
++    free(tmp);
++    return 0;
++}
++
++static int inspect_bpb(int fd, struct BpbInfo *out) {
++    uint8_t sec0[ESP_EXPECTED_BLK_SIZE];
++    if (pread_full(fd, sec0, sizeof(sec0), 0) != 0) return -1;
++    out->byts_per_sec = (uint16_t)(sec0[11] | (sec0[12] << 8));
++    out->sec_per_clus = sec0[13];
++    out->rsvd_sec_cnt = (uint16_t)(sec0[14] | (sec0[15] << 8));
++    out->num_fats = sec0[16];
++    out->fat_sz32 = (uint32_t)sec0[36] | ((uint32_t)sec0[37] << 8) |
++                    ((uint32_t)sec0[38] << 16) | ((uint32_t)sec0[39] << 24);
++    out->data_start_lba = (uint32_t)out->rsvd_sec_cnt + (uint32_t)out->num_fats * out->fat_sz32;
++    out->sig = (uint16_t)(sec0[510] | (sec0[511] << 8));
++    uint8_t dig[CC_SHA256_DIGEST_LENGTH];
++    CC_SHA256(sec0, sizeof(sec0), dig);
++    hex_encode(dig, sizeof(dig), out->sha256);
++    return 0;
++}
++
++static int hash_fat_file(FatVolume *v, const char *path, int *found, uint32_t *size_out, char sha_out[65]) {
++    FatFile f;
++    if (fat_open(v, path, &f) != 0) {
++        *found = 0;
++        *size_out = 0;
++        sha_out[0] = '\0';
++        return 0;
++    }
++    CC_SHA256_CTX ctx;
++    CC_SHA256_Init(&ctx);
++    uint8_t *buf = (uint8_t *)malloc(262144);
++    if (!buf) return -1;
++    uint64_t off = 0;
++    while (off < f.size) {
++        size_t take = (f.size - off > 262144) ? 262144 : (size_t)(f.size - off);
++        if (fat_read(v, &f, off, buf, take) != 0) {
++            free(buf);
++            return -1;
++        }
++        CC_SHA256_Update(&ctx, buf, (CC_LONG)take);
++        off += take;
++    }
++    free(buf);
++    uint8_t dig[CC_SHA256_DIGEST_LENGTH];
++    CC_SHA256_Final(dig, &ctx);
++    hex_encode(dig, sizeof(dig), sha_out);
++    *found = 1;
++    *size_out = f.size;
++    return 0;
++}
++
++static int emit_probe_json(int fd, uint32_t bs, uint64_t bc, int include_chunks) {
++    struct BpbInfo bpb;
++    if (inspect_bpb(fd, &bpb) != 0) {
++        fprintf(stderr, "ERROR: failed to read BPB: %s\n", strerror(errno));
++        return 1;
++    }
++    if (bpb.byts_per_sec != ESP_EXPECTED_BLK_SIZE || bpb.sig != 0xAA55) {
++        fprintf(stderr, "ERROR: unexpected BPB BytsPerSec=%u sig=0x%04x\n", bpb.byts_per_sec, bpb.sig);
++        return 1;
++    }
++
++    struct DevCtx dctx = { fd, bs, bc * (uint64_t)bs };
++    FatVolume vol;
++    if (fat_mount(&vol, dctx.total_bytes, dev_read, &dctx) != 0) {
++        fprintf(stderr, "ERROR: fat_mount failed\n");
++        return 1;
++    }
++
++    printf("{\n");
++    printf("  \"ok\": true,\n");
++    printf("  \"block_size\": %u,\n", bs);
++    printf("  \"block_count\": %llu,\n", (unsigned long long)bc);
++    printf("  \"total_bytes\": %llu,\n", (unsigned long long)(bc * (uint64_t)bs));
++    printf("  \"bpb\": {\n");
++    printf("    \"byts_per_sec\": %u,\n", bpb.byts_per_sec);
++    printf("    \"sec_per_clus\": %u,\n", bpb.sec_per_clus);
++    printf("    \"rsvd_sec_cnt\": %u,\n", bpb.rsvd_sec_cnt);
++    printf("    \"num_fats\": %u,\n", bpb.num_fats);
++    printf("    \"fat_sz32\": %u,\n", bpb.fat_sz32);
++    printf("    \"data_start_lba\": %u,\n", bpb.data_start_lba);
++    printf("    \"sha256\": \"%s\"\n", bpb.sha256);
++    printf("  },\n");
++
++    printf("  \"files\": {\n");
++    for (size_t i = 0; i < NUM_KEY_FILES; ++i) {
++        int found = 0;
++        uint32_t sz = 0;
++        char sha[65];
++        if (hash_fat_file(&vol, kKeyFiles[i], &found, &sz, sha) != 0) {
++            fprintf(stderr, "ERROR: failed reading FAT file %s\n", kKeyFiles[i]);
++            return 1;
++        }
++        printf("    \"%s\": ", kKeyFiles[i]);
++        if (found) {
++            printf("{\"present\": true, \"size\": %u, \"sha256\": \"%s\"}", sz, sha);
++        } else {
++            printf("{\"present\": false}");
++        }
++        printf("%s\n", (i + 1 < NUM_KEY_FILES) ? "," : "");
++    }
++    printf("  }");
++
++    if (include_chunks) {
++        uint8_t *io_buf = (uint8_t *)malloc(ESP_MAX_IO_BLOCKS * ESP_EXPECTED_BLK_SIZE);
++        if (!io_buf) return 1;
++        printf(",\n  \"chunk_sha256\": [\n");
++        for (uint32_t c = 0; c < ESP_NUM_CHUNKS; ++c) {
++            CC_SHA256_CTX ctx;
++            CC_SHA256_Init(&ctx);
++            uint64_t chunk_off = (uint64_t)c * ESP_CHUNK_BYTES;
++            for (uint32_t sub = 0; sub < ESP_CHUNK_BYTES; sub += ESP_MAX_IO_BLOCKS * ESP_EXPECTED_BLK_SIZE) {
++                if (pread_full(fd, io_buf, ESP_MAX_IO_BLOCKS * ESP_EXPECTED_BLK_SIZE, (off_t)(chunk_off + sub)) != 0) {
++                    fprintf(stderr, "ERROR: pread chunk %u failed: %s\n", c, strerror(errno));
++                    free(io_buf);
++                    return 1;
++                }
++                CC_SHA256_Update(&ctx, io_buf, (CC_LONG)(ESP_MAX_IO_BLOCKS * ESP_EXPECTED_BLK_SIZE));
++            }
++            uint8_t dig[CC_SHA256_DIGEST_LENGTH];
++            char hex[65];
++            CC_SHA256_Final(dig, &ctx);
++            hex_encode(dig, sizeof(dig), hex);
++            printf("    \"%s\"%s\n", hex, (c + 1 < ESP_NUM_CHUNKS) ? "," : "");
++        }
++        free(io_buf);
++        printf("  ]\n");
++    } else {
++        printf("\n");
++    }
++    printf("}\n");
++    return 0;
++}
++
++#ifdef ESP_HOST_VERIFY
++int main(int argc, char **argv) {
++    if (argc != 3 || strcmp(argv[1], "verify-image") != 0) {
++        fprintf(stderr, "Usage: %s verify-image <img_path>\n", argv[0]);
++        return 2;
++    }
++    int fd = open(argv[2], O_RDONLY);
++    if (fd < 0) {
++        perror("open");
++        return 1;
++    }
++    struct stat st;
++    if (fstat(fd, &st) != 0 || (uint64_t)st.st_size != ESP_EXPECTED_BYTES) {
++        fprintf(stderr, "ERROR: image size %lld != %llu\n",
++                (long long)st.st_size, (unsigned long long)ESP_EXPECTED_BYTES);
++        close(fd);
++        return 1;
++    }
++    int rc = emit_probe_json(fd, ESP_EXPECTED_BLK_SIZE, ESP_EXPECTED_BLK_COUNT, 1);
++    close(fd);
++    return rc;
++}
++#else
++
++static int check_esp_geometry(int fd, uint32_t *bs_out, uint64_t *bc_out) {
++    uint32_t bs = 0;
++    uint64_t bc = 0;
++    if (ioctl(fd, DKIOCGETBLOCKSIZE, &bs) != 0 || ioctl(fd, DKIOCGETBLOCKCOUNT, &bc) != 0) {
++        fprintf(stderr, "ERROR: DKIOCGETBLOCKSIZE/COUNT failed: %s\n", strerror(errno));
++        return -1;
++    }
++    if (bs != ESP_EXPECTED_BLK_SIZE || bc != ESP_EXPECTED_BLK_COUNT) {
++        fprintf(stderr, "ERROR: unexpected geometry block_size=%u block_count=%llu\n",
++                bs, (unsigned long long)bc);
++        return -1;
++    }
++    *bs_out = bs;
++    *bc_out = bc;
++    return 0;
++}
++
++static int tcp_connect(const char *host_ip, int port) {
++    int s = socket(AF_INET, SOCK_STREAM, 0);
++    if (s < 0) return -1;
++    int one = 1;
++    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
++    int rcvbuf = 1024 * 1024;
++    int sndbuf = 1024 * 1024;
++    setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
++    setsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
++    struct sockaddr_in sa;
++    memset(&sa, 0, sizeof(sa));
++    sa.sin_family = AF_INET;
++    sa.sin_port = htons((uint16_t)port);
++    if (inet_pton(AF_INET, host_ip, &sa.sin_addr) != 1) {
++        close(s);
++        return -1;
++    }
++    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
++        close(s);
++        return -1;
++    }
++    return s;
++}
++
++static int set_esp_lease(uint32_t sec) {
++    int val = (int)sec;
++    if (sysctlbyname("kern.opd2515.esp_rw_lease", NULL, NULL, &val, sizeof(val)) != 0) {
++        fprintf(stderr, "ERROR: sysctl kern.opd2515.esp_rw_lease=%u failed: %s\n", sec, strerror(errno));
++        return -1;
++    }
++    return 0;
++}
++
++static int get_esp_lease(int *val_out) {
++    int val = -1;
++    size_t sz = sizeof(val);
++    if (sysctlbyname("kern.opd2515.esp_rw_lease", &val, &sz, NULL, 0) != 0) return -1;
++    *val_out = val;
++    return 0;
++}
++
++static int cmd_probe(const char *dev) {
++    int fd = open(dev, O_RDONLY);
++    if (fd < 0) {
++        fprintf(stderr, "ERROR: open(%s, O_RDONLY): %s\n", dev, strerror(errno));
++        return 1;
++    }
++    uint32_t bs = 0;
++    uint64_t bc = 0;
++    int rc = 1;
++    if (check_esp_geometry(fd, &bs, &bc) == 0) {
++        rc = emit_probe_json(fd, bs, bc, 1);
++    }
++    close(fd);
++    return rc;
++}
++
++static int cmd_pull(const char *dev, const char *host_ip, int port, const char *token_hex, const char *chunks_arg) {
++    uint8_t tok[32];
++    if (hex_decode(token_hex, tok, sizeof(tok)) != 0) {
++        fprintf(stderr, "ERROR: invalid token hex\n");
++        return 1;
++    }
++    uint32_t chunk_ids[ESP_NUM_CHUNKS];
++    uint32_t nchunks = 0;
++    if (strcmp(chunks_arg, "all") == 0) {
++        for (uint32_t i = 0; i < ESP_NUM_CHUNKS; ++i) chunk_ids[nchunks++] = i;
++    } else if (chunks_arg[0] != '\0') {
++        char *copy = strdup(chunks_arg);
++        if (!copy) return 1;
++        char *saveptr = NULL;
++        for (char *p = strtok_r(copy, ",", &saveptr); p != NULL; p = strtok_r(NULL, ",", &saveptr)) {
++            char *end = NULL;
++            unsigned long v = strtoul(p, &end, 10);
++            if (!end || *end != '\0' || v >= ESP_NUM_CHUNKS || nchunks >= ESP_NUM_CHUNKS) {
++                fprintf(stderr, "ERROR: bad chunk index '%s'\n", p);
++                free(copy);
++                return 1;
++            }
++            chunk_ids[nchunks++] = (uint32_t)v;
++        }
++        free(copy);
++    }
++
++    int fd = open(dev, O_RDONLY);
++    if (fd < 0) {
++        fprintf(stderr, "ERROR: open(%s, O_RDONLY): %s\n", dev, strerror(errno));
++        return 1;
++    }
++    uint32_t bs = 0;
++    uint64_t bc = 0;
++    if (check_esp_geometry(fd, &bs, &bc) != 0) {
++        close(fd);
++        return 1;
++    }
++
++    int sock = tcp_connect(host_ip, port);
++    if (sock < 0) {
++        fprintf(stderr, "ERROR: connect(%s:%d): %s\n", host_ip, port, strerror(errno));
++        close(fd);
++        return 1;
++    }
++
++    uint8_t hdr[8 + 32 + 4];
++    memcpy(hdr, "OPDPULL1", 8);
++    memcpy(hdr + 8, tok, 32);
++    hdr[40] = (uint8_t)(nchunks & 0xFF);
++    hdr[41] = (uint8_t)((nchunks >> 8) & 0xFF);
++    hdr[42] = (uint8_t)((nchunks >> 16) & 0xFF);
++    hdr[43] = (uint8_t)((nchunks >> 24) & 0xFF);
++    if (write_full_fd(sock, hdr, sizeof(hdr)) != 0) {
++        fprintf(stderr, "ERROR: send pull header failed\n");
++        close(sock);
++        close(fd);
++        return 1;
++    }
++
++    uint8_t *chunk_buf = (uint8_t *)malloc(ESP_CHUNK_BYTES);
++    if (!chunk_buf) {
++        close(sock);
++        close(fd);
++        return 1;
++    }
++    for (uint32_t i = 0; i < nchunks; ++i) {
++        uint32_t cid = chunk_ids[i];
++        uint64_t base_off = (uint64_t)cid * ESP_CHUNK_BYTES;
++        for (uint32_t sub = 0; sub < ESP_CHUNK_BYTES; sub += ESP_MAX_IO_BLOCKS * ESP_EXPECTED_BLK_SIZE) {
++            if (pread_full(fd, chunk_buf + sub, ESP_MAX_IO_BLOCKS * ESP_EXPECTED_BLK_SIZE, (off_t)(base_off + sub)) != 0) {
++                fprintf(stderr, "ERROR: pread chunk %u failed: %s\n", cid, strerror(errno));
++                free(chunk_buf);
++                close(sock);
++                close(fd);
++                return 1;
++            }
++        }
++        uint8_t idx_le[4] = {
++            (uint8_t)(cid & 0xFF),
++            (uint8_t)((cid >> 8) & 0xFF),
++            (uint8_t)((cid >> 16) & 0xFF),
++            (uint8_t)((cid >> 24) & 0xFF),
++        };
++        if (write_full_fd(sock, idx_le, 4) != 0 || write_full_fd(sock, chunk_buf, ESP_CHUNK_BYTES) != 0) {
++            fprintf(stderr, "ERROR: send chunk %u failed: %s\n", cid, strerror(errno));
++            free(chunk_buf);
++            close(sock);
++            close(fd);
++            return 1;
++        }
++    }
++    free(chunk_buf);
++
++    char ack[4] = {0};
++    if (read_full_fd(sock, ack, 4) != 0 || memcmp(ack, "OKAY", 4) != 0) {
++        fprintf(stderr, "ERROR: did not receive OKAY ack from host\n");
++        close(sock);
++        close(fd);
++        return 1;
++    }
++    close(sock);
++    close(fd);
++    printf("{\"ok\": true, \"pulled_chunks\": %u}\n", nchunks);
++    return 0;
++}
++
++static uint32_t read_u32_le(const uint8_t *p) {
++    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static uint64_t read_u64_le(const uint8_t *p) {
++    return (uint64_t)read_u32_le(p) | ((uint64_t)read_u32_le(p + 4) << 32);
++}
++
++static int flush_run(int dev_fd, uint32_t start_lba, uint32_t run_blocks, const uint8_t *buf) {
++    if (run_blocks == 0) return 0;
++    if (start_lba == 0 || (uint64_t)start_lba + run_blocks > ESP_EXPECTED_BLK_COUNT) {
++        fprintf(stderr, "ERROR: refusing out-of-range/LBA0 write start=%u count=%u\n", start_lba, run_blocks);
++        return -1;
++    }
++    if (pwrite_full(dev_fd, buf, (size_t)run_blocks * ESP_EXPECTED_BLK_SIZE,
++                    (off_t)((uint64_t)start_lba * ESP_EXPECTED_BLK_SIZE)) != 0) {
++        fprintf(stderr, "ERROR: pwrite LBA %u count %u failed: %s\n", start_lba, run_blocks, strerror(errno));
++        return -1;
++    }
++    return 0;
++}
++
++static int cmd_apply(const char *dev, const char *host_ip, int port,
++                     const char *token_hex, const char *expected_sha_hex, uint32_t lease_sec) {
++    uint8_t tok[32];
++    if (hex_decode(token_hex, tok, sizeof(tok)) != 0 || strlen(expected_sha_hex) != 64) {
++        fprintf(stderr, "ERROR: invalid token or sha256 arg\n");
++        return 1;
++    }
++    if (lease_sec < 10 || lease_sec > 180) {
++        fprintf(stderr, "ERROR: lease_sec must be 10..180\n");
++        return 1;
++    }
++
++    /* Pre-check RO geometry before downloading */
++    int ro_fd = open(dev, O_RDONLY);
++    if (ro_fd < 0) {
++        fprintf(stderr, "ERROR: open(%s, O_RDONLY): %s\n", dev, strerror(errno));
++        return 1;
++    }
++    uint32_t bs = 0;
++    uint64_t bc = 0;
++    if (check_esp_geometry(ro_fd, &bs, &bc) != 0) {
++        close(ro_fd);
++        return 1;
++    }
++    close(ro_fd);
++
++    /* Phase A (STILL RO!): download delta stream to local temp file and verify SHA-256 + record structure */
++    int sock = tcp_connect(host_ip, port);
++    if (sock < 0) {
++        fprintf(stderr, "ERROR: connect(%s:%d): %s\n", host_ip, port, strerror(errno));
++        return 1;
++    }
++    uint8_t req[8 + 32];
++    memcpy(req, "OPDGETD1", 8);
++    memcpy(req + 8, tok, 32);
++    if (write_full_fd(sock, req, sizeof(req)) != 0) {
++        fprintf(stderr, "ERROR: send delta request failed\n");
++        close(sock);
++        return 1;
++    }
++
++    uint8_t dhdr[24];
++    if (read_full_fd(sock, dhdr, sizeof(dhdr)) != 0) {
++        fprintf(stderr, "ERROR: read delta header failed\n");
++        close(sock);
++        return 1;
++    }
++    if (memcmp(dhdr, "OPDDELT1", 8) != 0) {
++        fprintf(stderr, "ERROR: bad delta magic\n");
++        close(sock);
++        return 1;
++    }
++    uint32_t d_bs = read_u32_le(dhdr + 8);
++    uint32_t d_records = read_u32_le(dhdr + 12);
++    uint64_t d_payload_bytes = read_u64_le(dhdr + 16);
++    if (d_bs != ESP_EXPECTED_BLK_SIZE) {
++        fprintf(stderr, "ERROR: bad delta block size %u\n", d_bs);
++        close(sock);
++        return 1;
++    }
++
++    unlink(DELTA_TMP_PATH);
++    int dfd = open(DELTA_TMP_PATH, O_CREAT | O_TRUNC | O_RDWR, 0600);
++    if (dfd < 0) {
++        fprintf(stderr, "ERROR: open(%s): %s\n", DELTA_TMP_PATH, strerror(errno));
++        close(sock);
++        return 1;
++    }
++
++    CC_SHA256_CTX sha_ctx;
++    CC_SHA256_Init(&sha_ctx);
++    CC_SHA256_Update(&sha_ctx, dhdr, sizeof(dhdr));
++    if (write_full_fd(dfd, dhdr, sizeof(dhdr)) != 0) {
++        close(dfd);
++        unlink(DELTA_TMP_PATH);
++        close(sock);
++        return 1;
++    }
++
++    uint8_t *xfer = (uint8_t *)malloc(262144);
++    if (!xfer) {
++        close(dfd);
++        unlink(DELTA_TMP_PATH);
++        close(sock);
++        return 1;
++    }
++    uint64_t rem = d_payload_bytes;
++    while (rem > 0) {
++        size_t want = (rem > 262144) ? 262144 : (size_t)rem;
++        ssize_t n = read(sock, xfer, want);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            fprintf(stderr, "ERROR: delta recv failed: %s\n", strerror(errno));
++            free(xfer);
++            close(dfd);
++            unlink(DELTA_TMP_PATH);
++            close(sock);
++            return 1;
++        }
++        if (n == 0) {
++            fprintf(stderr, "ERROR: truncated delta stream (%llu remaining)\n", (unsigned long long)rem);
++            free(xfer);
++            close(dfd);
++            unlink(DELTA_TMP_PATH);
++            close(sock);
++            return 1;
++        }
++        CC_SHA256_Update(&sha_ctx, xfer, (CC_LONG)n);
++        if (write_full_fd(dfd, xfer, (size_t)n) != 0) {
++            fprintf(stderr, "ERROR: write tmp delta failed: %s\n", strerror(errno));
++            free(xfer);
++            close(dfd);
++            unlink(DELTA_TMP_PATH);
++            close(sock);
++            return 1;
++        }
++        rem -= (uint64_t)n;
++    }
++    free(xfer);
++    close(sock);
++
++    uint8_t dig[CC_SHA256_DIGEST_LENGTH];
++    char actual_sha[65];
++    CC_SHA256_Final(dig, &sha_ctx);
++    hex_encode(dig, sizeof(dig), actual_sha);
++    if (strcasecmp(actual_sha, expected_sha_hex) != 0) {
++        fprintf(stderr, "ERROR: delta SHA-256 mismatch: got %s expected %s\n", actual_sha, expected_sha_hex);
++        close(dfd);
++        unlink(DELTA_TMP_PATH);
++        return 1;
++    }
++
++    /* Validate every single record header in tmp delta file BEFORE unlocking esp_rw_lease */
++    if (lseek(dfd, sizeof(dhdr), SEEK_SET) != (off_t)sizeof(dhdr)) {
++        close(dfd);
++        unlink(DELTA_TMP_PATH);
++        return 1;
++    }
++    uint64_t parsed_bytes = 0;
++    for (uint32_t i = 0; i < d_records; ++i) {
++        uint8_t lba_le[4];
++        if (read_full_fd(dfd, lba_le, 4) != 0) {
++            fprintf(stderr, "ERROR: delta record %u truncated\n", i);
++            close(dfd);
++            unlink(DELTA_TMP_PATH);
++            return 1;
++        }
++        parsed_bytes += 4;
++        uint32_t lba = read_u32_le(lba_le);
++        if (lba == DELTA_BARRIER_LBA) continue;
++        if (lba == 0 || lba >= ESP_EXPECTED_BLK_COUNT) {
++            fprintf(stderr, "ERROR: forbidden LBA %u at record %u\n", lba, i);
++            close(dfd);
++            unlink(DELTA_TMP_PATH);
++            return 1;
++        }
++        if (lseek(dfd, ESP_EXPECTED_BLK_SIZE, SEEK_CUR) < 0) {
++            fprintf(stderr, "ERROR: seek past block %u failed\n", i);
++            close(dfd);
++            unlink(DELTA_TMP_PATH);
++            return 1;
++        }
++        parsed_bytes += ESP_EXPECTED_BLK_SIZE;
++    }
++    if (parsed_bytes != d_payload_bytes) {
++        fprintf(stderr, "ERROR: delta payload size mismatch (%llu != %llu)\n",
++                (unsigned long long)parsed_bytes, (unsigned long long)d_payload_bytes);
++        close(dfd);
++        unlink(DELTA_TMP_PATH);
++        return 1;
++    }
++
++    /* Phase B (Timed RW lease): apply records with contiguous run coalescing + explicit sync barriers */
++    int rc = 1;
++    int rw_fd = -1;
++    int lease_opened = 0;
++    uint8_t *run_buf = (uint8_t *)malloc(ESP_MAX_IO_BLOCKS * ESP_EXPECTED_BLK_SIZE);
++    if (!run_buf) goto cleanup;
++
++    if (set_esp_lease(lease_sec) != 0) goto cleanup;
++    lease_opened = 1;
++
++    /* Wait up to 2.5s for IOMedia::isWritable() to refresh after kIOMessageMediaParametersHaveChanged */
++    for (int attempt = 0; attempt < 50; ++attempt) {
++        rw_fd = open(dev, O_RDWR);
++        if (rw_fd >= 0) break;
++        if (errno != EACCES && errno != EROFS && errno != EPERM) break;
++        usleep(50000);
++    }
++    if (rw_fd < 0) {
++        fprintf(stderr, "ERROR: open(%s, O_RDWR) after esp_rw_lease=%u failed: %s\n",
++                dev, lease_sec, strerror(errno));
++        goto cleanup;
++    }
++
++    if (lseek(dfd, sizeof(dhdr), SEEK_SET) != (off_t)sizeof(dhdr)) {
++        fprintf(stderr, "ERROR: rewind tmp delta failed\n");
++        goto cleanup;
++    }
++
++    uint32_t run_start = 0;
++    uint32_t run_count = 0;
++    uint32_t blocks_written = 0;
++    uint32_t barriers_synced = 0;
++
++    for (uint32_t i = 0; i < d_records; ++i) {
++        uint8_t lba_le[4];
++        if (read_full_fd(dfd, lba_le, 4) != 0) {
++            fprintf(stderr, "ERROR: read delta lba %u failed\n", i);
++            goto cleanup;
++        }
++        uint32_t lba = read_u32_le(lba_le);
++        if (lba == DELTA_BARRIER_LBA) {
++            if (flush_run(rw_fd, run_start, run_count, run_buf) != 0) goto cleanup;
++            blocks_written += run_count;
++            run_count = 0;
++            if (ioctl(rw_fd, DKIOCSYNCHRONIZECACHE) != 0) {
++                fprintf(stderr, "ERROR: DKIOCSYNCHRONIZECACHE barrier failed: %s\n", strerror(errno));
++                goto cleanup;
++            }
++            barriers_synced++;
++            continue;
++        }
++        if (run_count > 0 && (lba != run_start + run_count || run_count >= ESP_MAX_IO_BLOCKS)) {
++            if (flush_run(rw_fd, run_start, run_count, run_buf) != 0) goto cleanup;
++            blocks_written += run_count;
++            run_count = 0;
++        }
++        if (run_count == 0) run_start = lba;
++        if (read_full_fd(dfd, run_buf + (size_t)run_count * ESP_EXPECTED_BLK_SIZE, ESP_EXPECTED_BLK_SIZE) != 0) {
++            fprintf(stderr, "ERROR: read delta block data %u failed\n", i);
++            goto cleanup;
++        }
++        run_count++;
++    }
++    if (flush_run(rw_fd, run_start, run_count, run_buf) != 0) goto cleanup;
++    blocks_written += run_count;
++    run_count = 0;
++
++    if (ioctl(rw_fd, DKIOCSYNCHRONIZECACHE) != 0) {
++        fprintf(stderr, "ERROR: final DKIOCSYNCHRONIZECACHE failed: %s\n", strerror(errno));
++        goto cleanup;
++    }
++    close(rw_fd);
++    rw_fd = -1;
++
++    /* Immediately lock back to RO before cold verification */
++    if (set_esp_lease(0) != 0) {
++        fprintf(stderr, "ERROR: failed to reset esp_rw_lease to 0\n");
++        goto cleanup;
++    }
++    lease_opened = 0;
++
++    int lease_check = -1;
++    if (get_esp_lease(&lease_check) != 0 || lease_check != 0) {
++        fprintf(stderr, "ERROR: esp_rw_lease read-back is %d (expected 0)\n", lease_check);
++        goto cleanup;
++    }
++
++    close(dfd);
++    dfd = -1;
++    unlink(DELTA_TMP_PATH);
++    free(run_buf);
++    run_buf = NULL;
++
++    /* Phase C (Cold read-back verification with esp_rw_lease == 0) */
++    fprintf(stderr, "APPLIED: blocks_written=%u barriers_synced=%u lease_after=0\n",
++            blocks_written, barriers_synced);
++    return cmd_probe(dev);
++
++cleanup:
++    if (rw_fd >= 0) {
++        ioctl(rw_fd, DKIOCSYNCHRONIZECACHE);
++        close(rw_fd);
++    }
++    if (lease_opened) {
++        set_esp_lease(0);
++    }
++    if (dfd >= 0) close(dfd);
++    unlink(DELTA_TMP_PATH);
++    if (run_buf) free(run_buf);
++    return rc;
++}
++
++int main(int argc, char **argv) {
++    signal(SIGPIPE, SIG_IGN);
++    if (argc < 3) {
++        fprintf(stderr, "Usage: %s <probe|pull|apply> <dev> ...\n", argv[0]);
++        return 2;
++    }
++    if (strcmp(argv[1], "probe") == 0 && argc == 3) {
++        return cmd_probe(argv[2]);
++    }
++    if (strcmp(argv[1], "pull") == 0 && argc == 7) {
++        return cmd_pull(argv[2], argv[3], atoi(argv[4]), argv[5], argv[6]);
++    }
++    if (strcmp(argv[1], "apply") == 0 && argc == 8) {
++        return cmd_apply(argv[2], argv[3], atoi(argv[4]), argv[5], argv[6], (uint32_t)atoi(argv[7]));
++    }
++    fprintf(stderr, "ERROR: invalid arguments\n");
++    return 2;
++}
++#endif
+diff --git a/scripts/flash_esp_ipados.py b/scripts/flash_esp_ipados.py
+new file mode 100755
+index 0000000..098b1f7
+--- /dev/null
++++ b/scripts/flash_esp_ipados.py
+@@ -0,0 +1,755 @@
++#!/usr/bin/env python3
++"""In-place iPadOS 27 ESP (`p17 unixnu_esp`) updater via /dev/rdiskN + Mac FAT32 block-delta sync.
++
++Eliminates the need to reboot into Android + ADB just to update iPadOS kernel/payloads on p17.
++
++Architecture:
++  1. Dynamically locates `Opd2515EspBlockDevice` -> child `IOMedia` BSD device (e.g. `/dev/rdisk4`).
++  2. Runs an entitled arm64e helper via `opd-debugd` (`/v1/run-bin`) to probe geometry, BPB,
++     key file SHA-256 (via firmware-identical `FatVolume.c`), and 512 x 1 MiB chunk hashes.
++  3. Incrementally syncs only mismatched 1 MiB chunks over LAN TCP into a local cache image
++     (`out/.esp-p17-cache.img`), saving a one-time pristine backup on first pull.
++  4. Modifies a working copy (`out/.esp-p17-work.img`) on Mac using `mtools` (`mcopy`/`mdel`):
++     - When `--slot stable` (default): rotates current `kernel-stable.macho*` -> `kernel-next.macho*`
++       first (unless `--no-rotate`), then installs the staged kit into `kernel-stable.macho*` and
++       updates `EFI/UniXNU/unixnu.toml`.
++     - When `--slot next`: installs the staged kit into `kernel-next.macho*` only.
++  5. Runs hard offline pre-flight checks BEFORE touching the tablet:
++     - `unixnu.toml` safety rules (`args < 1020`, `appsync=1`, `fb-bgra=1`, `tu-cb=0`,
++       no `data-reset=1`, no `fb-10bit=1`, no Boot Guard keys).
++     - LBA 0 (BPB, 4096 B) bit-for-bit unchanged and `BytsPerSec == 4096`.
++     - `/sbin/fsck_msdos -n` clean (when supported for 4096 B image) + host-compiled `FatVolume.c`
++       verification of `EFI/UniXNU/IDENTITY.BIN` unchanged, all 5+1 kit files matching SHA-256,
++       and all 5 rotated `kernel-next.macho*` files matching pre-edit `kernel-stable.macho*`.
++  6. Generates an ordered 4096 B block-delta stream (Phase 1: data clusters -> SYNC barrier ->
++     Phase 2a: FAT2 -> SYNC barrier -> Phase 2b: FAT1 + FSInfo -> SYNC barrier; LBA 0 forbidden).
++  7. In live mode (not `--dry-run`): streams delta to tablet, tablet verifies delta SHA-256 while
++     still RO, opens timed `kern.opd2515.esp_rw_lease`, writes Phase 1 -> Phase 2 with
++     `DKIOCSYNCHRONIZECACHE` barriers, immediately locks `esp_rw_lease = 0`, then performs cold
++     hardware read-back verification of 512/512 chunks + `FatVolume.c` file SHA-256.
++"""
++from __future__ import annotations
++
++import argparse
++import base64
++import datetime
++import hashlib
++import json
++import os
++import plistlib
++import re
++from secrets import token_bytes
++import shutil
++import socket
++import struct
++import subprocess
++import sys
++import tempfile
++import threading
++import time
++from pathlib import Path
++
++REPO = Path(__file__).resolve().parent.parent
++HELPER_SRC = REPO / "board/opd2515/tools/esp-flash/esp_block_sync.c"
++FAT_INC_DIR = REPO / "board/opd2515/package/qcom"
++DEFAULT_CACHE_IMG = REPO / "out/.esp-p17-cache.img"
++DEFAULT_WORK_IMG = REPO / "out/.esp-p17-work.img"
++
++ESP_BLOCK_SIZE = 4096
++ESP_BLOCK_COUNT = 131072
++ESP_TOTAL_BYTES = ESP_BLOCK_SIZE * ESP_BLOCK_COUNT
++ESP_CHUNK_BYTES = 1024 * 1024
++ESP_NUM_CHUNKS = 512
++DELTA_BARRIER_LBA = 0xFFFFFFFF
++
++PAYLOAD_SUFFIXES = ("", ".adt", ".gpuaddon", ".trustcache", ".vroot")
++IDENTITY_REL = "EFI/UniXNU/IDENTITY.BIN"
++TOML_REL = "EFI/UniXNU/unixnu.toml"
++
++sys.path.insert(0, str(REPO / "scripts"))
++import pad_debug  # noqa: E402
++
++
++def sha256_bytes(data: bytes) -> str:
++    return hashlib.sha256(data).hexdigest()
++
++
++def sha256_file(path: Path) -> str:
++    h = hashlib.sha256()
++    with path.open("rb") as f:
++        while True:
++            b = f.read(1024 * 1024)
++            if not b:
++                break
++            h.update(b)
++    return h.hexdigest()
++
++
++def detect_local_ip_for(peer_ip: str, peer_port: int = 2727) -> str:
++    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
++    try:
++        s.connect((peer_ip, peer_port))
++        return s.getsockname()[0]
++    finally:
++        s.close()
++
++
++def validate_ipados_unixnu_toml(toml_text: str) -> None:
++    forbidden_keys = ("fallback", "max_failures", "boot_guard_platform")
++    for line in toml_text.splitlines():
++        stripped = line.strip()
++        if not stripped or stripped.startswith("#"):
++            continue
++        for k in forbidden_keys:
++            if re.match(rf"^{k}\s*=", stripped):
++                raise SystemExit(f"SAFETY ABORT: forbidden Boot Guard key '{k}' in iPadOS unixnu.toml")
++
++    args_matches = re.findall(r'^args\s*=\s*"([^"]*)"', toml_text, re.M)
++    if not args_matches:
++        raise SystemExit("SAFETY ABORT: no args= entries found in unixnu.toml")
++    for idx, a in enumerate(args_matches):
++        raw_len = len(a.encode("utf-8"))
++        if raw_len >= 1020:
++            raise SystemExit(f"SAFETY ABORT: unixnu.toml entry[{idx}] args length {raw_len} >= 1020")
++        tokens = set(a.split())
++        if "data-reset=1" in tokens:
++            raise SystemExit(f"SAFETY ABORT: forbidden data-reset=1 in unixnu.toml entry[{idx}]")
++        if "fb-10bit=1" in tokens:
++            raise SystemExit(f"SAFETY ABORT: forbidden fb-10bit=1 in unixnu.toml entry[{idx}]")
++        for req in ("appsync=1", "fb-bgra=1", "tu-cb=0"):
++            if req not in tokens:
++                raise SystemExit(f"SAFETY ABORT: missing required '{req}' in unixnu.toml entry[{idx}]")
++
++
++def compile_tablet_helper() -> bytes:
++    sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
++    with tempfile.TemporaryDirectory(prefix="opd-esp-helper-") as td:
++        out_bin = Path(td) / "esp_block_sync"
++        ent = Path(td) / "ent.plist"
++        subprocess.run(
++            [
++                "xcrun", "clang",
++                "-target", "arm64e-apple-ios27.0",
++                "-isysroot", sdk,
++                "-O2", "-Wall", "-Wextra",
++                f"-I{FAT_INC_DIR}",
++                str(HELPER_SRC),
++                "-o", str(out_bin),
++            ],
++            check=True,
++        )
++        ent.write_bytes(plistlib.dumps({
++            "application-identifier": "org.unixnu.esp-block-sync",
++            "platform-application": True,
++            "com.apple.private.security.no-sandbox": True,
++            "com.apple.private.security.disk-device-access": True,
++            "com.apple.private.iokit.user-client-allow-all": True,
++        }))
++        subprocess.run(
++            [
++                "codesign", "--force", "--sign", "-",
++                "--pagesize", "4096", "--digest-algorithm", "sha256",
++                "--identifier", "org.unixnu.esp-block-sync",
++                "--entitlements", str(ent),
++                str(out_bin),
++            ],
++            check=True,
++            stdout=subprocess.DEVNULL,
++            stderr=subprocess.DEVNULL,
++        )
++        return out_bin.read_bytes()
++
++
++def compile_host_verifier(out_path: Path) -> Path:
++    subprocess.run(
++        [
++            "xcrun", "clang",
++            "-O2", "-Wall", "-Wextra",
++            "-DESP_HOST_VERIFY",
++            f"-I{FAT_INC_DIR}",
++            str(HELPER_SRC),
++            "-o", str(out_path),
++        ],
++        check=True,
++    )
++    return out_path
++
++
++def run_tablet_helper(
++    base_url: str,
++    token: str,
++    helper_bin: bytes,
++    prog_args: list[str],
++    timeout_sec: float = 120.0,
++) -> dict:
++    params = {
++        "timeout_ms": int(timeout_sec * 1000),
++        "args_b64": base64.b64encode(json.dumps(prog_args).encode("utf-8")).decode("ascii"),
++    }
++    res = pad_debug.http_call(
++        base_url, token, "POST", "/v1/run-bin",
++        params=params, body=helper_bin, timeout=timeout_sec + 20.0,
++    )
++    if res.get("stderr"):
++        for line in res["stderr"].splitlines():
++            print(f"  [tablet] {line}", file=sys.stderr)
++    if not res.get("ok") or int(res.get("exit_code", 1)) != 0:
++        raise SystemExit(
++            f"ERROR: tablet helper failed (args={prog_args}): "
++            f"exit={res.get('exit_code')} sig={res.get('signal')} err={res.get('error')}"
++        )
++    stdout = (res.get("stdout") or "").strip()
++    try:
++        return json.loads(stdout)
++    except json.JSONDecodeError as e:
++        raise SystemExit(f"ERROR: non-JSON output from tablet helper ({e}):\n{stdout[:500]}")
++
++
++def discover_esp_rdisk(base_url: str, token: str) -> str:
++    esp = pad_debug.http_call(base_url, token, "GET", "/v1/ioreg", params={"class": "Opd2515EspBlockDevice"})
++    esp_entries = esp.get("entries", [])
++    if len(esp_entries) != 1:
++        raise SystemExit(f"ERROR: expected 1 Opd2515EspBlockDevice, found {len(esp_entries)}")
++    esp_props = esp_entries[0].get("properties", {})
++    if int(esp_props.get("OPD2515EspBlocks", 0)) != ESP_BLOCK_COUNT:
++        raise SystemExit(f"ERROR: unexpected OPD2515EspBlocks={esp_props.get('OPD2515EspBlocks')}")
++
++    media = pad_debug.http_call(base_url, token, "GET", "/v1/ioreg", params={"class": "IOMedia"})
++    matches: list[dict] = []
++    for entry in media.get("entries", []):
++        props = entry.get("properties", {})
++        if (
++            int(props.get("Size", 0)) == ESP_TOTAL_BYTES
++            and int(props.get("Preferred Block Size", 0)) == ESP_BLOCK_SIZE
++            and props.get("Whole") is True
++            and props.get("BSD Name")
++            and "unixnu_esp" in str(entry.get("name", ""))
++        ):
++            matches.append(props)
++    if len(matches) != 1:
++        raise SystemExit(f"ERROR: expected 1 unixnu_esp IOMedia (512 MiB, 4096 B), found {len(matches)}: {matches}")
++    m = matches[0]
++    if m.get("Open") is True:
++        raise SystemExit(f"SAFETY ABORT: {m['BSD Name']} is currently Open=true (mounted/busy)!")
++    bsd_name = str(m["BSD Name"])
++    if not re.fullmatch(r"disk\d+", bsd_name):
++        raise SystemExit(f"SAFETY ABORT: unexpected BSD Name '{bsd_name}'")
++    return f"/dev/r{bsd_name}"
++
++
++def compute_image_chunk_hashes(img_path: Path) -> list[str]:
++    hashes: list[str] = []
++    with img_path.open("rb") as f:
++        for _ in range(ESP_NUM_CHUNKS):
++            buf = f.read(ESP_CHUNK_BYTES)
++            if len(buf) != ESP_CHUNK_BYTES:
++                raise SystemExit(f"ERROR: image {img_path} shorter than 512 MiB")
++            hashes.append(sha256_bytes(buf))
++    return hashes
++
++
++def pull_mismatched_chunks(
++    base_url: str,
++    token: str,
++    helper_bin: bytes,
++    dev_path: str,
++    local_ip: str,
++    cache_img: Path,
++    tablet_chunks: list[str],
++) -> None:
++    cache_img.parent.mkdir(parents=True, exist_ok=True)
++    need_init = (not cache_img.is_file()) or (cache_img.stat().st_size != ESP_TOTAL_BYTES)
++    if need_init:
++        needed = list(range(ESP_NUM_CHUNKS))
++        with cache_img.open("wb") as f:
++            f.truncate(ESP_TOTAL_BYTES)
++    else:
++        local_chunks = compute_image_chunk_hashes(cache_img)
++        needed = [i for i in range(ESP_NUM_CHUNKS) if local_chunks[i] != tablet_chunks[i]]
++
++    if not needed:
++        print(f"==> Cache {cache_img} already matches tablet 512/512 chunks (0 MiB to pull).")
++        return
++
++    print(f"==> Pulling {len(needed)}/{ESP_NUM_CHUNKS} MiB from tablet {dev_path} -> {cache_img} ...")
++    sess_tok = token_bytes(32)
++    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
++    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
++    srv.bind((local_ip, 0))
++    srv.listen(1)
++    srv.settimeout(120.0)
++    port = srv.getsockname()[1]
++
++    err_box: list[BaseException] = []
++
++    def recv_exact(conn: socket.socket, n: int) -> bytes:
++        out = bytearray()
++        while len(out) < n:
++            part = conn.recv(n - len(out))
++            if not part:
++                raise RuntimeError(f"EOF during pull ({len(out)}/{n})")
++            out.extend(part)
++        return bytes(out)
++
++    def server_worker() -> None:
++        try:
++            conn, _ = srv.accept()
++            with conn:
++                conn.settimeout(120.0)
++                hdr = recv_exact(conn, 44)
++                if hdr[:8] != b"OPDPULL1" or hdr[8:40] != sess_tok:
++                    raise RuntimeError("Invalid pull header/token")
++                cnt = struct.unpack_from("<I", hdr, 40)[0]
++                if cnt != len(needed):
++                    raise RuntimeError(f"Pull chunk count mismatch: {cnt} != {len(needed)}")
++                t0 = time.monotonic()
++                with cache_img.open("r+b") as f:
++                    for idx_i in range(cnt):
++                        cid = struct.unpack("<I", recv_exact(conn, 4))[0]
++                        data = recv_exact(conn, ESP_CHUNK_BYTES)
++                        got = sha256_bytes(data)
++                        if got != tablet_chunks[cid]:
++                            raise RuntimeError(f"Pulled chunk {cid} SHA-256 mismatch")
++                        f.seek(cid * ESP_CHUNK_BYTES)
++                        f.write(data)
++                        if (idx_i + 1) % 64 == 0 or (idx_i + 1) == cnt:
++                            dt = max(time.monotonic() - t0, 1e-3)
++                            print(f"    pulled {idx_i + 1:3d}/{cnt} MiB ({(idx_i + 1) / dt:5.1f} MiB/s)")
++                conn.sendall(b"OKAY")
++        except BaseException as e:
++            err_box.append(e)
++        finally:
++            srv.close()
++
++    th = threading.Thread(target=server_worker, daemon=True)
++    th.start()
++    chunk_arg = "all" if len(needed) == ESP_NUM_CHUNKS else ",".join(str(i) for i in needed)
++    run_tablet_helper(
++        base_url, token, helper_bin,
++        ["pull", dev_path, local_ip, str(port), sess_tok.hex(), chunk_arg],
++        timeout_sec=180.0,
++    )
++    th.join(timeout=10.0)
++    if err_box:
++        raise SystemExit(f"ERROR during pull: {err_box[0]}")
++
++    # Re-verify all 512 chunks locally
++    final_chunks = compute_image_chunk_hashes(cache_img)
++    if final_chunks != tablet_chunks:
++        raise SystemExit("ERROR: local cache chunk SHA-256 mismatch after pull!")
++    print("==> Verified pulled cache image: 512/512 chunks match tablet.")
++
++    # Save pristine backup once if none exists yet
++    backups = sorted(cache_img.parent.glob(".esp-p17-backup-*.img"))
++    if not backups:
++        ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
++        backup_path = cache_img.parent / f".esp-p17-backup-{ts}.img"
++        shutil.copy2(cache_img, backup_path)
++        print(f"==> Saved pristine p17 backup -> {backup_path}")
++
++
++def run_mtools(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
++    env = os.environ.copy()
++    env["MTOOLS_SKIP_CHECK"] = "1"
++    return subprocess.run(cmd, env=env, check=check, capture_output=True, text=True)
++
++
++def mtools_exists(img: Path, fat_path: str) -> bool:
++    cp = run_mtools(["mdir", "-i", str(img), f"::/{fat_path}"], check=False)
++    return cp.returncode == 0
++
++
++def mtools_replace(img: Path, local_src: Path, fat_dst: str) -> None:
++    if mtools_exists(img, fat_dst):
++        run_mtools(["mdel", "-i", str(img), f"::/{fat_dst}"], check=True)
++    run_mtools(["mcopy", "-i", str(img), str(local_src), f"::/{fat_dst}"], check=True)
++
++
++def resolve_kit_files(kit_dir: Path) -> tuple[dict[str, Path], Path]:
++    kit_dir = kit_dir.resolve()
++    payloads: dict[str, Path] = {}
++    for suf in PAYLOAD_SUFFIXES:
++        cand_stable = kit_dir / f"kernel-stable.macho{suf}"
++        cand_plain = kit_dir / f"kernel.macho{suf}"
++        if cand_stable.is_file():
++            payloads[suf] = cand_stable
++        elif cand_plain.is_file():
++            payloads[suf] = cand_plain
++        else:
++            raise SystemExit(f"ERROR: missing kernel payload 'kernel-stable.macho{suf}' in {kit_dir}")
++    toml_path = kit_dir / "unixnu.toml"
++    if not toml_path.is_file():
++        raise SystemExit(f"ERROR: missing unixnu.toml in {kit_dir}")
++    return payloads, toml_path
++
++
++def edit_work_image_mac(
++    cache_img: Path,
++    work_img: Path,
++    kit_payloads: dict[str, Path],
++    kit_toml: Path,
++    slot: str,
++    rotate_stable_to_next: bool,
++    update_toml: bool,
++    pre_files: dict,
++) -> dict[str, str]:
++    """Mutate a working copy of p17 on Mac via mtools; returns dict of expected file SHA-256."""
++    shutil.copy2(cache_img, work_img)
++
++    expected: dict[str, str] = {}
++    if not pre_files.get(IDENTITY_REL, {}).get("present"):
++        raise SystemExit(f"SAFETY ABORT: {IDENTITY_REL} missing from live p17!")
++    expected[IDENTITY_REL] = pre_files[IDENTITY_REL]["sha256"]
++
++    with tempfile.TemporaryDirectory(prefix="opd-esp-stage-") as td:
++        td_path = Path(td)
++        if slot == "stable" and rotate_stable_to_next:
++            print("==> Rotating current kernel-stable.macho* -> kernel-next.macho* inside work image...")
++            for suf in PAYLOAD_SUFFIXES:
++                src_rel = f"EFI/UniXNU/Payloads/kernel-stable.macho{suf}"
++                dst_rel = f"EFI/UniXNU/Payloads/kernel-next.macho{suf}"
++                if not pre_files.get(src_rel, {}).get("present"):
++                    raise SystemExit(f"ERROR: cannot rotate missing {src_rel}")
++                tmp_f = td_path / f"rot{suf or '.bin'}"
++                run_mtools(["mcopy", "-i", str(work_img), f"::/{src_rel}", str(tmp_f)], check=True)
++                got = sha256_file(tmp_f)
++                if got != pre_files[src_rel]["sha256"]:
++                    raise SystemExit(f"ERROR: mcopy extract mismatch for {src_rel}")
++                mtools_replace(work_img, tmp_f, dst_rel)
++                expected[dst_rel] = got
++
++        print(f"==> Copying staged kit files into slot='{slot}' inside work image...")
++        for suf in PAYLOAD_SUFFIXES:
++            src_file = kit_payloads[suf]
++            dst_rel = f"EFI/UniXNU/Payloads/kernel-{slot}.macho{suf}"
++            mtools_replace(work_img, src_file, dst_rel)
++            expected[dst_rel] = sha256_file(src_file)
++
++        if update_toml:
++            mtools_replace(work_img, kit_toml, TOML_REL)
++            expected[TOML_REL] = sha256_file(kit_toml)
++        elif pre_files.get(TOML_REL, {}).get("present"):
++            expected[TOML_REL] = pre_files[TOML_REL]["sha256"]
++
++    return expected
++
++
++def verify_work_image_offline(
++    cache_img: Path,
++    work_img: Path,
++    expected_files: dict[str, str],
++    pre_bpb_sha: str,
++) -> dict:
++    print("==> Running hard offline pre-flight verification on Mac work image...")
++    # 1. Exact size & LBA 0 (BPB) bit-for-bit unchanged
++    if work_img.stat().st_size != ESP_TOTAL_BYTES:
++        raise SystemExit(f"SAFETY ABORT: work image size changed ({work_img.stat().st_size})")
++    with cache_img.open("rb") as f1, work_img.open("rb") as f2:
++        bpb_old = f1.read(ESP_BLOCK_SIZE)
++        bpb_new = f2.read(ESP_BLOCK_SIZE)
++    if bpb_old != bpb_new or sha256_bytes(bpb_new) != pre_bpb_sha:
++        raise SystemExit("SAFETY ABORT: LBA 0 (BPB) changed during FAT32 edit!")
++    bps = struct.unpack_from("<H", bpb_new, 11)[0]
++    if bps != ESP_BLOCK_SIZE:
++        raise SystemExit(f"SAFETY ABORT: BPB BytsPerSec={bps} != {ESP_BLOCK_SIZE}")
++
++    # 2. fsck_msdos -n (read-only FAT32 structure audit)
++    fsck = subprocess.run(["/sbin/fsck_msdos", "-n", str(work_img)], capture_output=True, text=True)
++    if fsck.returncode == 0:
++        print("    [PASS] /sbin/fsck_msdos -n clean")
++    else:
++        combined = (fsck.stdout + "\n" + fsck.stderr).strip()
++        raise SystemExit(f"SAFETY ABORT: /sbin/fsck_msdos -n failed (rc={fsck.returncode}):\n{combined}")
++
++    # 3. Host-compiled FatVolume.c verification (exact firmware FAT32 parser)
++    with tempfile.TemporaryDirectory(prefix="opd-fat-verify-") as td:
++        vbin = compile_host_verifier(Path(td) / "esp_fat_verify_host")
++        cp = subprocess.run([str(vbin), "verify-image", str(work_img)], check=True, capture_output=True, text=True)
++        vinfo = json.loads(cp.stdout)
++
++    if vinfo["bpb"]["sha256"] != pre_bpb_sha:
++        raise SystemExit("SAFETY ABORT: host FatVolume BPB SHA-256 mismatch!")
++
++    vfiles = vinfo["files"]
++    for rel, exp_sha in expected_files.items():
++        ent = vfiles.get(rel, {})
++        if not ent.get("present"):
++            raise SystemExit(f"SAFETY ABORT: {rel} missing in host FatVolume check!")
++        if ent.get("sha256") != exp_sha:
++            raise SystemExit(
++                f"SAFETY ABORT: host FatVolume SHA-256 mismatch on {rel}: "
++                f"got {ent.get('sha256')} expected {exp_sha}"
++            )
++    print(f"    [PASS] Host FatVolume.c verified {len(expected_files)}/{len(expected_files)} files + IDENTITY.BIN intact")
++
++    # 4. Cross-check IDENTITY.BIN via mcopy as well
++    with tempfile.TemporaryDirectory(prefix="opd-id-check-") as td:
++        id_out = Path(td) / "IDENTITY.BIN"
++        run_mtools(["mcopy", "-i", str(work_img), f"::/{IDENTITY_REL}", str(id_out)], check=True)
++        if sha256_file(id_out) != expected_files[IDENTITY_REL]:
++            raise SystemExit("SAFETY ABORT: mcopy IDENTITY.BIN SHA-256 mismatch!")
++    print(f"    [PASS] IDENTITY.BIN cross-checked via mcopy ({expected_files[IDENTITY_REL][:16]}...)")
++    return vinfo
++
++
++def build_ordered_delta(
++    cache_img: Path,
++    work_img: Path,
++    bpb_info: dict,
++    delta_out: Path,
++) -> tuple[str, int, dict[str, int]]:
++    rsvd = int(bpb_info["rsvd_sec_cnt"])
++    num_fats = int(bpb_info["num_fats"])
++    fat_sz = int(bpb_info["fat_sz32"])
++    data_start = int(bpb_info["data_start_lba"])
++    fat1_start = rsvd
++    fat2_start = rsvd + fat_sz if num_fats >= 2 else data_start
++
++    phase1_data: list[tuple[int, bytes]] = []
++    phase2a_fat2: list[tuple[int, bytes]] = []
++    phase2b_fat1_meta: list[tuple[int, bytes]] = []
++
++    with cache_img.open("rb") as f_old, work_img.open("rb") as f_new:
++        for lba in range(ESP_BLOCK_COUNT):
++            b_old = f_old.read(ESP_BLOCK_SIZE)
++            b_new = f_new.read(ESP_BLOCK_SIZE)
++            if b_old == b_new:
++                continue
++            if lba == 0:
++                raise SystemExit("SAFETY ABORT: LBA 0 appears in block delta!")
++            if lba >= data_start:
++                phase1_data.append((lba, b_new))
++            elif lba >= fat2_start:
++                phase2a_fat2.append((lba, b_new))
++            else:
++                phase2b_fat1_meta.append((lba, b_new))
++
++    # Build ordered stream with explicit DKIOCSYNCHRONIZECACHE barriers between phases
++    records: list[tuple[int, bytes | None]] = []
++    for lba, blk in phase1_data:
++        records.append((lba, blk))
++    if phase1_data:
++        records.append((DELTA_BARRIER_LBA, None))
++    for lba, blk in phase2a_fat2:
++        records.append((lba, blk))
++    if phase2a_fat2:
++        records.append((DELTA_BARRIER_LBA, None))
++    for lba, blk in phase2b_fat1_meta:
++        records.append((lba, blk))
++    if phase2b_fat1_meta:
++        records.append((DELTA_BARRIER_LBA, None))
++
++    payload_bytes = sum(4 + (ESP_BLOCK_SIZE if blk is not None else 0) for _, blk in records)
++    hdr = struct.pack("<8sIIQ", b"OPDDELT1", ESP_BLOCK_SIZE, len(records), payload_bytes)
++
++    h = hashlib.sha256()
++    with delta_out.open("wb") as out:
++        out.write(hdr)
++        h.update(hdr)
++        for lba, blk in records:
++            lba_b = struct.pack("<I", lba)
++            out.write(lba_b)
++            h.update(lba_b)
++            if blk is not None:
++                out.write(blk)
++                h.update(blk)
++
++    stats = {
++        "phase1_data_blocks": len(phase1_data),
++        "phase2a_fat2_blocks": len(phase2a_fat2),
++        "phase2b_fat1_meta_blocks": len(phase2b_fat1_meta),
++        "total_blocks": len(phase1_data) + len(phase2a_fat2) + len(phase2b_fat1_meta),
++        "records": len(records),
++        "delta_bytes": len(hdr) + payload_bytes,
++    }
++    return h.hexdigest(), len(hdr) + payload_bytes, stats
++
++
++def apply_delta_to_tablet(
++    base_url: str,
++    token: str,
++    helper_bin: bytes,
++    dev_path: str,
++    local_ip: str,
++    delta_path: Path,
++    delta_sha: str,
++    lease_sec: int,
++) -> dict:
++    sess_tok = token_bytes(32)
++    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
++    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
++    srv.bind((local_ip, 0))
++    srv.listen(1)
++    srv.settimeout(120.0)
++    port = srv.getsockname()[1]
++
++    err_box: list[BaseException] = []
++
++    def recv_exact(conn: socket.socket, n: int) -> bytes:
++        out = bytearray()
++        while len(out) < n:
++            part = conn.recv(n - len(out))
++            if not part:
++                raise RuntimeError("EOF waiting for delta request")
++            out.extend(part)
++        return bytes(out)
++
++    def server_worker() -> None:
++        try:
++            conn, _ = srv.accept()
++            with conn:
++                conn.settimeout(120.0)
++                req = recv_exact(conn, 40)
++                if req[:8] != b"OPDGETD1" or req[8:40] != sess_tok:
++                    raise RuntimeError("Invalid delta request header/token")
++                t0 = time.monotonic()
++                total = delta_path.stat().st_size
++                sent = 0
++                with delta_path.open("rb") as f:
++                    while True:
++                        buf = f.read(262144)
++                        if not buf:
++                            break
++                        conn.sendall(buf)
++                        sent += len(buf)
++                dt = max(time.monotonic() - t0, 1e-3)
++                print(f"    streamed delta {sent / 1048576.0:.2f} MiB in {dt:.2f} s ({sent / 1048576.0 / dt:.1f} MiB/s)")
++        except BaseException as e:
++            err_box.append(e)
++        finally:
++            srv.close()
++
++    th = threading.Thread(target=server_worker, daemon=True)
++    th.start()
++    post_probe = run_tablet_helper(
++        base_url, token, helper_bin,
++        ["apply", dev_path, local_ip, str(port), sess_tok.hex(), delta_sha, str(lease_sec)],
++        timeout_sec=max(180.0, float(lease_sec) + 60.0),
++    )
++    th.join(timeout=10.0)
++    if err_box:
++        raise SystemExit(f"ERROR serving delta: {err_box[0]}")
++    return post_probe
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser(description=__doc__)
++    ap.add_argument("--host", required=True, help="Tablet LAN IP (e.g. 192.0.2.10)")
++    ap.add_argument("--port", type=int, default=2727)
++    ap.add_argument("--token", dest="auth_override", help="Override opd-debugd X-OPD-Token")
++    ap.add_argument("--kit", type=Path, required=True, help="Staged ESP kit directory (contains kernel-stable.macho* + unixnu.toml)")
++    ap.add_argument("--slot", choices=("stable", "next"), default="stable", help="Target boot slot (default: stable)")
++    ap.add_argument("--no-rotate", action="store_true", help="Skip rotating stable -> next before updating stable")
++    ap.add_argument("--update-toml", action="store_true", help="Force updating unixnu.toml even for --slot next")
++    ap.add_argument("--lease-sec", type=int, default=120, help="Timed kern.opd2515.esp_rw_lease seconds (10..180)")
++    ap.add_argument("--cache-img", type=Path, default=DEFAULT_CACHE_IMG)
++    ap.add_argument("--dry-run", action="store_true", help="Pull, edit, verify offline & compute delta; 0 writes to tablet")
++    args = ap.parse_args()
++
++    # 1. Validate staged kit & unixnu.toml before talking to tablet
++    kit_payloads, kit_toml = resolve_kit_files(args.kit)
++    update_toml = (args.slot == "stable") or bool(args.update_toml)
++    if update_toml:
++        validate_ipados_unixnu_toml(kit_toml.read_text(encoding="utf-8"))
++        print(f"==> Validated {kit_toml} (args < 1020 B, safe iPadOS flags, no Boot Guard keys).")
++
++    # 2. Compile entitled tablet helper & connect to opd-debugd
++    print("==> Compiling arm64e iPadOS 27 ESP block helper...")
++    helper_bin = compile_tablet_helper()
++    tok = pad_debug.load_token(args.auth_override)
++    base_url = pad_debug.resolve_base_url(args.host, args.port, tok)
++    local_ip = detect_local_ip_for(args.host, args.port)
++
++    # 3. Dynamically locate p17 unixnu_esp raw device & verify lease is currently 0
++    dev_path = discover_esp_rdisk(base_url, tok)
++    lease_res = pad_debug.http_call(base_url, tok, "GET", "/v1/sysctl", params={"name": "kern.opd2515.esp_rw_lease"})
++    if int(lease_res.get("value", -1)) != 0:
++        raise SystemExit(f"SAFETY ABORT: kern.opd2515.esp_rw_lease is {lease_res.get('value')} (expected 0 before start)")
++    print(f"==> Discovered live ESP device: {dev_path} (512 MiB, 4096 B, Open=false, esp_rw_lease=0)")
++
++    # 4. Probe live tablet ESP (RO)
++    print("==> Probing live tablet ESP (BPB, FatVolume files, 512 MiB chunk hashes)...")
++    pre_probe = run_tablet_helper(base_url, tok, helper_bin, ["probe", dev_path], timeout_sec=60.0)
++    pre_bpb = pre_probe["bpb"]
++    pre_files = pre_probe["files"]
++    print(
++        f"    BPB: BytsPerSec={pre_bpb['byts_per_sec']} SecPerClus={pre_bpb['sec_per_clus']} "
++        f"Rsvd={pre_bpb['rsvd_sec_cnt']} FATs={pre_bpb['num_fats']} FATSz={pre_bpb['fat_sz32']} "
++        f"DataLBA={pre_bpb['data_start_lba']}"
++    )
++    print(f"    IDENTITY.BIN: {pre_files.get(IDENTITY_REL)}")
++
++    # 5. Pull mismatched chunks to Mac cache image
++    pull_mismatched_chunks(base_url, tok, helper_bin, dev_path, local_ip, args.cache_img, pre_probe["chunk_sha256"])
++
++    # 6. Edit working copy on Mac & run hard offline pre-flight checks
++    work_img = DEFAULT_WORK_IMG
++    expected_files = edit_work_image_mac(
++        args.cache_img, work_img, kit_payloads, kit_toml,
++        slot=args.slot,
++        rotate_stable_to_next=(not args.no_rotate),
++        update_toml=update_toml,
++        pre_files=pre_files,
++    )
++    work_vinfo = verify_work_image_offline(args.cache_img, work_img, expected_files, pre_bpb["sha256"])
++
++    # 7. Build ordered two-phase block delta
++    with tempfile.TemporaryDirectory(prefix="opd-esp-delta-") as td:
++        delta_path = Path(td) / "esp_delta.bin"
++        delta_sha, delta_bytes, stats = build_ordered_delta(args.cache_img, work_img, pre_bpb, delta_path)
++        print(
++            f"==> Block delta ready: {stats['total_blocks']} blocks "
++            f"({stats['total_blocks'] * ESP_BLOCK_SIZE / 1048576.0:.2f} MiB) | "
++            f"Phase1(data)={stats['phase1_data_blocks']} "
++            f"Phase2a(FAT2)={stats['phase2a_fat2_blocks']} "
++            f"Phase2b(FAT1/meta)={stats['phase2b_fat1_meta_blocks']} | "
++            f"delta_sha256={delta_sha[:16]}..."
++        )
++
++        if stats["total_blocks"] == 0:
++            print("==> Tablet ESP already identical to target image (0 blocks to write).")
++            return 0
++
++        if args.dry_run:
++            print("==> DRY-RUN COMPLETE: 0 bytes written to tablet, esp_rw_lease never unlocked.")
++            return 0
++
++        # 8. Live apply + cold read-back verification
++        print(f"==> Applying delta to {dev_path} on tablet (timed lease={args.lease_sec}s)...")
++        post_probe = apply_delta_to_tablet(
++            base_url, tok, helper_bin, dev_path, local_ip,
++            delta_path, delta_sha, args.lease_sec,
++        )
++
++    # 9. Verify esp_rw_lease == 0 AND 512/512 chunks + all key files match 100%
++    lease_after = pad_debug.http_call(base_url, tok, "GET", "/v1/sysctl", params={"name": "kern.opd2515.esp_rw_lease"})
++    if int(lease_after.get("value", -1)) != 0:
++        raise SystemExit(f"CRITICAL: kern.opd2515.esp_rw_lease is {lease_after.get('value')} after flash!")
++
++    if post_probe["chunk_sha256"] != work_vinfo["chunk_sha256"]:
++        bad = [i for i in range(ESP_NUM_CHUNKS) if post_probe["chunk_sha256"][i] != work_vinfo["chunk_sha256"][i]]
++        raise SystemExit(f"CRITICAL: cold read-back chunk SHA-256 mismatch on {len(bad)} chunks: {bad[:10]}")
++
++    post_files = post_probe["files"]
++    for rel, exp_sha in expected_files.items():
++        ent = post_files.get(rel, {})
++        if not ent.get("present") or ent.get("sha256") != exp_sha:
++            raise SystemExit(f"CRITICAL: cold read-back FAT32 mismatch on {rel}: {ent} != {exp_sha}")
++
++    # 10. Commit verified work image as new local cache
++    shutil.move(str(work_img), str(args.cache_img))
++    print("\n=====================================================================")
++    print(f"PASS: In-place iPadOS ESP update verified (512/512 chunks + {len(expected_files)}/{len(expected_files)} files)")
++    print(f"  esp_rw_lease : 0 (locked RO)")
++    print(f"  IDENTITY.BIN : {post_files[IDENTITY_REL]['sha256']} (UNCHANGED)")
++    for rel in sorted(expected_files):
++        if rel == IDENTITY_REL:
++            continue
++        ent = post_files[rel]
++        print(f"  {rel:<48s} {ent['size']:10d} B  {ent['sha256'][:16]}...")
++    print("=====================================================================")
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())

@@ -1,0 +1,12 @@
+基线：patches/build72/（opd2515-release）
+新增行	删除行	相对路径
+178	6	board/opd2515/patches/xnu-ipados27/0066-opd2515-ipados27-storage-volrole-and-space.patch
+86	0	board/opd2515/patches/xnu-ipados27/0067-opd2515-ipados27-storage-compat-inject.patch
+1	0	board/opd2515/patches/xnu-ipados27/series
+239	0	board/opd2515/tools/storage-compat/StorageCompat.mm
+53	0	board/opd2515/tools/storage-compat/StorageCompatLogic.h
+142	0	board/opd2515/tools/storage-compat/build.py
+17	0	board/opd2515/tools/storage-compat/test.sh
+52	0	tests/storage_compat_host_test.cpp
+
+共 8 个文件，新增 768 行，删除 6 行，补丁共 901 行。

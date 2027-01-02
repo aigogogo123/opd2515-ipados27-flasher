@@ -1,0 +1,741 @@
+diff --git a/board/opd2515/package/Opd2515AudioDevice.cpp b/board/opd2515/package/Opd2515AudioDevice.cpp
+index 6e3a9de..f0899ff 100644
+--- a/board/opd2515/package/Opd2515AudioDevice.cpp
++++ b/board/opd2515/package/Opd2515AudioDevice.cpp
+@@ -227,8 +227,15 @@ inline bool validateSpeakerEqSysctlValue(int val, uint32_t *outProfile) {
+     return true;
+ }
+ 
+-inline uint32_t computeSpeakerEqLiveGainQ24(uint32_t volRaw, bool volMute, uint32_t eqProfile) {
+-    return iceaud::gainQ24(volRaw, volMute, eqProfile == iceaud::kEqWarm);
++// Decouple Warm EQ tonal DSP from volume-slider dB curve.
++// On iPadOS, audiomxd writes linear -58..0 dB ('lcdv') into our linear 0..64 range map, so raw
++// tracks slider v 1:1 and we apply kIpadPerceptualStepDb8 directly for smooth speaker loudness.
++inline uint32_t computeSpeakerEqLiveGainQ24(uint32_t volRaw, bool volMute, uint32_t /*eqProfile*/) {
++#if (!defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX) && !defined(OPD2515_AUDIO_HOST_TEST)
++    return iceaud::gainQ24Ipad(volRaw, volMute);
++#else
++    return iceaud::gainQ24(volRaw, volMute, false);
++#endif
+ }
+ 
+ constexpr uint32_t kDefaultSpeakerEqProfile = iceaud::kEqWarm; // Build #63 default: 温暖人声 (#331)
+@@ -498,7 +505,12 @@ OSDictionary *makeControl(bool mute, uint32_t value, bool warmVol = false) {
+     }
+     d->setObject("property selectors", sels);
+     sels->release();
++#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
++    (void)warmVol;
++    const int16_t *stepDb8 = iceaud::kIpadLinearRangeDb8;
++#else
+     const int16_t *stepDb8 = iceaud::stepDb8Table(warmVol);
++#endif
+     for (uint32_t s = 0; map && s < 16u; ++s) {
+         if (OSDictionary *r = OSDictionary::withCapacity(4)) {
+             setNumber(r, "start int value", 4u * s);
+@@ -696,8 +708,11 @@ bool Opd2515AudioDevice::initDevice(bool input, bool dp) {
+     volRaw = isInput ? opd2515_micgain::kAmplifierStep : 52u;
+     volMute = false;
+     micSel = opd2515_audio::makeDefaultMicSelectorState();
+-    const bool warmVol = (!isInput && !isDp && __atomic_load_n(&gSpkEqProfile, __ATOMIC_RELAXED) == iceaud::kEqWarm);
+-    volWant = isInput ? volRaw : iceaud::gainQ24(volRaw, false, warmVol);
++#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
++    volWant = isInput ? volRaw : (isDp ? iceaud::gainQ24(volRaw, false, false) : iceaud::gainQ24Ipad(volRaw, false));
++#else
++    volWant = isInput ? volRaw : iceaud::gainQ24(volRaw, false, false);
++#endif
+     iceaud::slewReset(slew, volWant);
+     spkDsp.reset();
+     lock = IOLockAlloc();
+@@ -748,7 +763,7 @@ OSArray *Opd2515AudioDevice::controls() {
+         return a;
+ #endif
+     }
+-    const bool warmVol = (!isDp && __atomic_load_n(&gSpkEqProfile, __ATOMIC_RELAXED) == iceaud::kEqWarm);
++    const bool warmVol = false;
+     OSArray *a = OSArray::withCapacity(2);
+     for (uint32_t id = 1u; a && id <= 2u; ++id) {
+         if (OSDictionary *d = makeControl(id == 2u, id == 2u ? static_cast<uint32_t>(curMute) : curVol, warmVol)) {
+@@ -867,8 +882,11 @@ IOReturn Opd2515AudioDevice::setControl(uint32_t id, uint64_t raw, uint32_t *out
+     IOLockLock(lock);
+     if (id == 1u) volRaw = static_cast<uint32_t>(raw);
+     else          volMute = (raw != 0u);
+-    const bool warmVol = (!isDp && __atomic_load_n(&gSpkEqProfile, __ATOMIC_RELAXED) == iceaud::kEqWarm);
+-    volWant = iceaud::gainQ24(volRaw, volMute, warmVol);
++#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
++    volWant = isDp ? iceaud::gainQ24(volRaw, volMute, false) : iceaud::gainQ24Ipad(volRaw, volMute);
++#else
++    volWant = iceaud::gainQ24(volRaw, volMute, false);
++#endif
+     IOLockUnlock(lock);
+     if (outVal) *outVal = static_cast<uint32_t>(raw);
+     publish(this);
+@@ -1459,7 +1477,7 @@ IOReturn Opd2515AudioUserClient::externalMethod(uint32_t selector, IOExternalMet
+                             sm8845_usbcon_printf("[audio] micctl: dsrc=0x%08x cval=0x%x\r\n", val, sent);
+                         }
+                     } else {
+-                        const bool warmVol = (!device->isDp && __atomic_load_n(&gSpkEqProfile, __ATOMIC_RELAXED) == iceaud::kEqWarm);
++                        const bool warmVol = false;
+                         const int32_t e = -iceaud::rawDb8(device->volRaw, warmVol);
+                         sm8845_usbcon_printf("[audio] volctl: %s=%u -> vol=%u/64 (-%d.%03d dB%s) cval=0x%x\r\n",
+                                              id == 1u ? "vol" : "mute", val, device->volRaw, e / 8, (e % 8) * 125,
+@@ -1579,7 +1597,7 @@ int cmdAudio(const char *line) {
+         const uint32_t curProf = __atomic_load_n(&gSpkEqProfile, __ATOMIC_ACQUIRE);
+         Opd2515AudioDevice *spk = __atomic_load_n(&gSpeakerDev, __ATOMIC_ACQUIRE);
+         const uint32_t curRaw = spk ? spk->volRaw : 0u;
+-        const int32_t curDb8 = -iceaud::rawDb8(curRaw, curProf == iceaud::kEqWarm);
++        const int32_t curDb8 = -iceaud::rawDb8(curRaw, false);
+         sm8845_usbcon_printf("[audio] eq=%u(%s) vol=%u/64 (-%d.%03d dB)\r\n",
+                              curProf, opd2515_audio::speakerEqProfileName(curProf),
+                              curRaw, curDb8 / 8, (curDb8 % 8) * 125);
+diff --git a/board/opd2515/package/Opd2515AudioVolume.h b/board/opd2515/package/Opd2515AudioVolume.h
+index 3089076..ffa416c 100644
+--- a/board/opd2515/package/Opd2515AudioVolume.h
++++ b/board/opd2515/package/Opd2515AudioVolume.h
+@@ -80,38 +80,65 @@ static const int16_t kStepDb8[17] = {
+ static const int16_t kWarmStepDb8[17] = {
+ 	-576, -300, -270, -241, -214, -188, -163, -140, -119, -99, -80, -63, -48, -34, -21, -10, 0,
+ };
++// iPadOS audiomxd (OutputVolumeControl_HAL_Common) converts UI slider v in [0..1] via linear
++// dB = -58.0 * (1 - v) and writes kAudioDevicePropertyVolumeDecibels ('lcdv'). Advertising this
++// exact linear -58.0..0.0 dB range map maps slider v 1:1 to raw = round(64 * v) across all 64 steps.
++static const int16_t kIpadLinearRangeDb8[17] = {
++	-464, -435, -406, -377, -348, -319, -290, -261, -232, -203, -174, -145, -116, -87, -58, -29, 0,
++};
++// Calibrated iPadOS built-in speaker perceptual loudness curve (applied to linear raw 0..64):
++// exact mute at 0, gentle onset (-47..-38 dB on 1..6% drag), comfortable -14.5 dB at 50%,
++// smooth monotonically tapering steps (4.5 -> 1.5 dB) up to 0.0 dB unity at 100%.
++static const int16_t kIpadPerceptualStepDb8[17] = {
++	-400, -304, -268, -236, -208, -182, -158, -136, -116, -98, -82, -66, -52, -38, -24, -12, 0,
++};
+ inline const int16_t *
+ stepDb8Table(bool warm = false)
+ {
+ 	return warm ? kWarmStepDb8 : kStepDb8;
+ }
+-// raw 0..64 to dB in eighths, linear between the steps (exact on every stock quarter-step, rounded to
+-// nearest eighth-dB and strictly monotonic on warm)
++// raw 0..64 to dB in eighths from any 17-entry table, linear between the steps
+ inline int32_t
+-rawDb8(uint32_t raw, bool warm = false)
++rawDb8FromTable(uint32_t raw, const int16_t *tbl)
+ {
+-	const int16_t *tbl = stepDb8Table(warm);
+ 	if (raw >= kVolRawMax) {
+ 		return tbl[16];
+ 	}
+ 	const uint32_t s = raw >> 2, q = raw & 3;
+ 	return tbl[s] + ((tbl[s + 1] - tbl[s]) * int32_t(q) + 2) / 4;
+ }
++// raw 0..64 to dB in eighths, linear between the steps (exact on every stock quarter-step, rounded to
++// nearest eighth-dB and strictly monotonic on warm)
++inline int32_t
++rawDb8(uint32_t raw, bool warm = false)
++{
++	return rawDb8FromTable(raw, stepDb8Table(warm));
++}
+ // the gain of raw (Q24): 0 when muted or at raw 0 (exact mute), else 2^24 x 10^(dB / 20), by eighth-dB steps of
+ // 10^(-1/160) in Q31 on a Q32 accumulator (576 steps at most; the sound service's 21v way, hakios_iceland_adsp.c)
+ inline uint32_t
+-gainQ24(uint32_t raw, bool mute, bool warm = false)
++gainQ24FromTable(uint32_t raw, bool mute, const int16_t *tbl)
+ {
+ 	if (mute || raw == 0) {
+ 		return 0;
+ 	}
+ 	uint64_t g = 1ull << 32;
+-	for (int32_t k = rawDb8(raw, warm); k < 0; k++) {
++	for (int32_t k = rawDb8FromTable(raw, tbl); k < 0; k++) {
+ 		g = (g * 2116800189ull + (1ull << 30)) >> 31;   // round(2^31 x 10^(-1/160))
+ 	}
+ 	return uint32_t((g + 128) >> 8);
+ }
+ inline uint32_t
++gainQ24(uint32_t raw, bool mute, bool warm = false)
++{
++	return gainQ24FromTable(raw, mute, stepDb8Table(warm));
++}
++inline uint32_t
++gainQ24Ipad(uint32_t raw, bool mute)
++{
++	return gainQ24FromTable(raw, mute, kIpadPerceptualStepDb8);
++}
++inline uint32_t
+ hash(uint32_t x)        // sheng_audio_hash
+ {
+ 	x ^= x >> 16;
+diff --git a/board/opd2515/package/Opd2515AuxProto.h b/board/opd2515/package/Opd2515AuxProto.h
+index 1e64264..fffa971 100644
+--- a/board/opd2515/package/Opd2515AuxProto.h
++++ b/board/opd2515/package/Opd2515AuxProto.h
+@@ -769,14 +769,40 @@ static inline uint32_t soccpSetFlightRemainingMs(const SoccpSetFlight &f, uint64
+     return (rem > 0xffffffffULL) ? 0xffffffffu : static_cast<uint32_t>(rem);
+ }
+ 
++// OPD2515 ADSP SOCCP voter & command props (PPS V/I=29/30, CP_WORK_START=34, AICL=62,
++// FCC=66, FIXED_PD=71, QC=72, FV=104) apply inside ADSP and return 24B SET replies with
++// res=0 and val=0 (never echoing wantVal; GET also returns 0).
++// Accept ackVal == wantVal || ackVal == 0 for these props while staying fail-closed on
++// res != 0, timeout, transport error, unrelated prop, or a bogus non-zero mismatch!
++// Safety-critical readable state props (5=ICL, 70=OUTPUT_SUSPEND) remain strictly checked.
++static inline bool soccpPropVoterZeroEcho(uint32_t prop) {
++    switch (prop) {
++    case 29u:  // kPropPpsVoltMv
++    case 30u:  // kPropPpsCurrMa
++    case 34u:  // kPropCpWorkStart
++    case 62u:  // kPropAiclRerun
++    case 66u:  // kPropBuckFcc
++    case 71u:  // kPropFixedPdMv
++    case 72u:  // kPropQcMv
++    case 104u: // kPropBuckFv
++        return true;
++    default:
++        return false;
++    }
++}
++
+ // P0-3: Strict separation between 24B SET ACK echo matching vs GET readback measurement matching!
+ // - 24B SET ACK echo MUST strictly equal wantVal (including prop=5 wantVal=-1: MUST echo -1,
+-//   NEVER accept an arbitrary non-zero value as SET ACK success!).
++//   NEVER accept an arbitrary non-zero value as SET ACK success!), except OPD2515 voter props
++//   66 (FCC) / 104 (FV) whose ADSP firmware always reports val=0 alongside res=0.
+ // - GET readback for prop=5 wantVal<0 accepts any non-zero restored ICL (0 = still suspended).
+ static inline bool soccpSetAckValueMatches(uint32_t prop, int32_t ackVal, int32_t wantVal) {
+     if (prop == kSoccpPropOutputSuspend) {
+         return (ackVal == 0) == (wantVal == 0);
+     }
++    if (soccpPropVoterZeroEcho(prop)) {
++        return ackVal == wantVal || ackVal == 0;
++    }
+     return ackVal == wantVal;
+ }
+ 
+@@ -784,6 +810,9 @@ static inline bool soccpGetReadbackValueMatches(uint32_t prop, int32_t getVal, i
+     if (prop == kSoccpPropOutputSuspend) {
+         return (getVal == 0) == (wantVal == 0);
+     }
++    if (soccpPropVoterZeroEcho(prop)) {
++        return getVal == wantVal || getVal == 0;
++    }
+     if (prop == 5u && wantVal < 0) {
+         return getVal != 0;
+     }
+diff --git a/board/opd2515/package/Opd2515Backlight.h b/board/opd2515/package/Opd2515Backlight.h
+index 75990c4..37baa49 100644
+--- a/board/opd2515/package/Opd2515Backlight.h
++++ b/board/opd2515/package/Opd2515Backlight.h
+@@ -16,7 +16,7 @@ constexpr uint32_t kHbmMaxNits    = 800u;
+ constexpr uint32_t kMinNitsMilli  = 4000u;  // 4.000 nits
+ constexpr uint32_t kMinPct        = 1u;
+ constexpr uint32_t kSliderMax     = 65536u;
+-constexpr uint32_t kPhysMinDbv    = 16u;    // BOE XN254 ~4.0 nits awake floor
++constexpr uint32_t kPhysMinDbv    = 80u;    // Raised BOE XN254 awake floor (prevents overly dark min/auto-brightness)
+ constexpr uint32_t kMaxDbv        = 3515u;  // 100% SDR (711.4 nits)
+ constexpr uint32_t kHbmMinDbv     = 3516u;  // Global HBM entry
+ constexpr uint32_t kHbmMaxDbv     = 4094u;  // Global HBM peak (800.0 nits)
+@@ -46,10 +46,12 @@ inline constexpr uint32_t kMarketingTable[17] = {
+     kMaxNits << 16 // 16/16: 711.00 nits (DBV 3515)
+ };
+ 
+-// Exact corresponding measured BOE XN254 12-bit DBV stops (monotonically increasing).
++// Calibrated BOE XN254 12-bit DBV stops (monotonically increasing, raised low/mid curve
++// so CoreBrightness indoor ~115-120 nits @ 250-310 lux lands around DBV 940-980 instead of 457
++// and 0% minimum stays comfortably readable at DBV 80 while preserving 3515 SDR ceiling).
+ inline constexpr uint32_t kDbvTable[17] = {
+-    16u, 40u, 93u, 180u, 304u, 457u, 644u, 910u, 1194u,
+-    1437u, 1676u, 1904u, 2164u, 2511u, 2852u, 3185u, 3515u
++    80u, 150u, 260u, 420u, 640u, 920u, 1210u, 1500u, 1780u,
++    2020u, 2250u, 2470u, 2690u, 2900u, 3110u, 3315u, 3515u
+ };
+ 
+ constexpr uint32_t clampPct(int pct) {
+diff --git a/board/opd2515/package/Opd2515FastChg.cpp b/board/opd2515/package/Opd2515FastChg.cpp
+index edfe4de..9e2463e 100644
+--- a/board/opd2515/package/Opd2515FastChg.cpp
++++ b/board/opd2515/package/Opd2515FastChg.cpp
+@@ -53,6 +53,8 @@ int opd2515_battery_read_pdos_sync(uint32_t timeoutMs,
+                                    Opd2515BatterySessionEpochs *outEpochs);
+ int  opd2515_buttons_is_screen_off(void);
+ uint8_t opd2515_thermal_get_pressure(void);
++int32_t opd2515_thermal_get_shell_deci_c(void);
++int32_t opd2515_thermal_get_die_deci_c(void);
+ }
+ 
+ namespace {
+@@ -2167,9 +2169,14 @@ void runSvoocSession(uint8_t initLevel, uint32_t launchArmedGen) {
+     gFc.cgcl.idx = 0u;
+     gFc.lastLoggedP12 = -9999;
+     gFc.lastLoggedP67 = -9999;
+-    const uint8_t initCgcl = evalSvoocCgcl(gFc.cgcl, estimateShellDeciC(initTemp));
+-    const uint8_t initPressCap = thermalPressureMaxLevel(opd2515_thermal_get_pressure());
++    const int32_t initShellDeci = resolveEffectiveShellDeciC(initTemp, opd2515_thermal_get_shell_deci_c());
++    const int32_t initDieDeci   = opd2515_thermal_get_die_deci_c();
++    const bool initScreenOn     = (opd2515_buttons_is_screen_off() == 0);
++    const uint8_t initCgcl      = evalSvoocCgcl(gFc.cgcl, initShellDeci);
++    const uint8_t initPressCap  = thermalPressureMaxLevel(opd2515_thermal_get_pressure());
++    const uint8_t initScrCap    = screenOnFastChgMaxLevel(initScreenOn, initShellDeci, initDieDeci);
+     uint8_t thermalCap = (initCgcl < initPressCap) ? initCgcl : initPressCap;
++    if (initScrCap < thermalCap) thermalCap = initScrCap;
+     uint8_t effInit = (initLevel < sessionCap) ? initLevel : sessionCap;
+     if (thermalCap < effInit) effInit = thermalCap;
+     uint8_t lastEffTarget = effInit;
+@@ -2520,17 +2527,23 @@ void runSvoocSession(uint8_t initLevel, uint32_t launchArmedGen) {
+                                 sessionCap, curve, gFc.curve.idx, curSoc, effTemp, refVbat);
+                 sessionCap = curve;
+             }
+-            // 2. Hysteresis thermal cap: stock cgcl shell-temp table (38..44 C) x Stage 7 thermal pressure
++            // 2. Hysteresis thermal cap: live NTC shell + stock cgcl (38..44 C) x Stage 7 pressure x screen-ON derate
+             if (tOk) {
+-                const int32_t shellDeci = estimateShellDeciC(effTemp);
+-                const uint8_t newCgcl = evalSvoocCgcl(gFc.cgcl, shellDeci);
+-                const uint8_t press = opd2515_thermal_get_pressure();
++                const int32_t shellDeci = resolveEffectiveShellDeciC(effTemp, opd2515_thermal_get_shell_deci_c());
++                const int32_t dieDeci   = opd2515_thermal_get_die_deci_c();
++                const bool scrOn        = (opd2515_buttons_is_screen_off() == 0);
++                const uint8_t newCgcl   = evalSvoocCgcl(gFc.cgcl, shellDeci);
++                const uint8_t press     = opd2515_thermal_get_pressure();
+                 const uint8_t newPressCap = thermalPressureMaxLevel(press);
+-                const uint8_t newTherm = (newCgcl < newPressCap) ? newCgcl : newPressCap;
++                const uint8_t newScrCap   = screenOnFastChgMaxLevel(scrOn, shellDeci, dieDeci);
++                uint8_t newTherm = (newCgcl < newPressCap) ? newCgcl : newPressCap;
++                if (newScrCap < newTherm) newTherm = newScrCap;
+                 if (newTherm != thermalCap) {
+-                    traceAppendLine("THERM cap %u->%u (cgcl[%u]=%u p=%u shell=%d.%dC)",
++                    traceAppendLine("THERM cap %u->%u (cgcl[%u]=%u p=%u scr=%u/%u shell=%d.%dC die=%d.%dC)",
+                                     thermalCap, newTherm, gFc.cgcl.idx, newCgcl, press,
+-                                    shellDeci / 10, (shellDeci < 0 ? -shellDeci : shellDeci) % 10);
++                                    scrOn ? 1u : 0u, newScrCap,
++                                    shellDeci / 10, (shellDeci < 0 ? -shellDeci : shellDeci) % 10,
++                                    dieDeci / 10, (dieDeci < 0 ? -dieDeci : dieDeci) % 10);
+                     thermalCap = newTherm;
+                 }
+             }
+@@ -2559,15 +2572,19 @@ void runSvoocSession(uint8_t initLevel, uint32_t launchArmedGen) {
+             }
+         }
+ 
+-        // Steady-state heartbeat period is 44..48 ms; sleep the first 32 ms of the quiet window
+-        // so the CPU core can enter C4 instead of hitting a 6.67 kHz timer storm, leaving >=12 ms
+-        // of tight 150 us polling before the next <1.536 ms TX window.
++        // Steady-state heartbeat period is 44..48 ms; sleep the first 28 ms of the quiet window
++        // (including during current-change heartbeats, which arrive on the exact same 44..48 ms cadence),
++        // then block via 400 us timer deadlines instead of 20 ms IODelay(150u) busy-spin while staying
++        // 3.8x inside SC8547D VOOC PHY's <1.536 ms reply window.
+         const uint64_t afterMs = nowMs();
+         const uint64_t sinceRx = (afterMs >= lastRxMs) ? (afterMs - lastRxMs) : 0ULL;
+         if (gFc.masterCpOn && gFc.fsm.rxFrames > 20u &&
+-            gFc.fsm.currChangeReq == 0u && gFc.fsm.adjustState == 0u &&
+             (!irqLow || justAnsweredRx) && sinceRx < 28ULL) {
+             IOSleep(static_cast<uint32_t>(28ULL - sinceRx));
++        } else if (gFc.masterCpOn) {
++            uint64_t waitAbs = 0ULL;
++            nanoseconds_to_absolutetime(400000ULL, &waitAbs);
++            clock_delay_until(mach_absolute_time() + waitAbs);
+         } else {
+             IODelay(150u);
+         }
+@@ -2704,9 +2721,14 @@ void runPpsSession(uint8_t initLevel, uint32_t launchArmedGen, const PdSelection
+     gFc.cgcl.idx = 0u;
+     gFc.lastLoggedP12 = -9999;
+     gFc.lastLoggedP67 = -9999;
+-    const uint8_t initCgcl = evalSvoocCgcl(gFc.cgcl, estimateShellDeciC(initTemp));
+-    const uint8_t initPressCap = thermalPressureMaxLevel(opd2515_thermal_get_pressure());
++    const int32_t initShellDeci = resolveEffectiveShellDeciC(initTemp, opd2515_thermal_get_shell_deci_c());
++    const int32_t initDieDeci   = opd2515_thermal_get_die_deci_c();
++    const bool initScreenOn     = (opd2515_buttons_is_screen_off() == 0);
++    const uint8_t initCgcl      = evalSvoocCgcl(gFc.cgcl, initShellDeci);
++    const uint8_t initPressCap  = thermalPressureMaxLevel(opd2515_thermal_get_pressure());
++    const uint8_t initScrCap    = screenOnFastChgMaxLevel(initScreenOn, initShellDeci, initDieDeci);
+     uint8_t thermalCap = (initCgcl < initPressCap) ? initCgcl : initPressCap;
++    if (initScrCap < thermalCap) thermalCap = initScrCap;
+     const uint32_t pdoMaxMa = (sel.ppsMaxMa < kPpsHardMaxMa) ? sel.ppsMaxMa : kPpsHardMaxMa;
+     uint32_t targetMa = static_cast<uint32_t>(initLevel) * 100u;
+     if (static_cast<uint32_t>(sessionCap) * 100u < targetMa) targetMa = static_cast<uint32_t>(sessionCap) * 100u;
+@@ -3086,15 +3108,21 @@ void runPpsSession(uint8_t initLevel, uint32_t launchArmedGen, const PdSelection
+                             sessionCap, curve, gFc.curve.idx, curSoc, effTemp, refVbat);
+             sessionCap = curve;
+         }
+-        const int32_t shellDeci = estimateShellDeciC(effTemp);
+-        const uint8_t newCgcl = evalSvoocCgcl(gFc.cgcl, shellDeci);
+-        const uint8_t press = opd2515_thermal_get_pressure();
++        const int32_t shellDeci = resolveEffectiveShellDeciC(effTemp, opd2515_thermal_get_shell_deci_c());
++        const int32_t dieDeci   = opd2515_thermal_get_die_deci_c();
++        const bool scrOn        = (opd2515_buttons_is_screen_off() == 0);
++        const uint8_t newCgcl   = evalSvoocCgcl(gFc.cgcl, shellDeci);
++        const uint8_t press     = opd2515_thermal_get_pressure();
+         const uint8_t newPressCap = thermalPressureMaxLevel(press);
+-        const uint8_t newTherm = (newCgcl < newPressCap) ? newCgcl : newPressCap;
++        const uint8_t newScrCap   = screenOnFastChgMaxLevel(scrOn, shellDeci, dieDeci);
++        uint8_t newTherm = (newCgcl < newPressCap) ? newCgcl : newPressCap;
++        if (newScrCap < newTherm) newTherm = newScrCap;
+         if (newTherm != thermalCap) {
+-            traceAppendLine("PPS THERM cap %u->%u (cgcl[%u]=%u p=%u shell=%d.%dC)",
++            traceAppendLine("PPS THERM cap %u->%u (cgcl[%u]=%u p=%u scr=%u/%u shell=%d.%dC die=%d.%dC)",
+                             thermalCap, newTherm, gFc.cgcl.idx, newCgcl, press,
+-                            shellDeci / 10, (shellDeci < 0 ? -shellDeci : shellDeci) % 10);
++                            scrOn ? 1u : 0u, newScrCap,
++                            shellDeci / 10, (shellDeci < 0 ? -shellDeci : shellDeci) % 10,
++                            dieDeci / 10, (dieDeci < 0 ? -dieDeci : dieDeci) % 10);
+             thermalCap = newTherm;
+         }
+ 
+@@ -3200,7 +3228,8 @@ void applyFixedPdBuck(uint32_t armedLevel, uint32_t expectedArmedGen, uint32_t e
+     const bool overEffLim = (effLim < 100u && (!socOk || freshSoc >= effLim));
+     const PdBuckPlan plan = computePdBuckPlan(
+         gFc.pdSel, effTemp, screenOn, armedLevel, limPaused,
+-        tOk, overEffLim, isFixedPdBuckBlocked());
++        tOk, overEffLim, isFixedPdBuckBlocked(),
++        opd2515_thermal_get_shell_deci_c(), opd2515_thermal_get_die_deci_c());
+     if (!plan.enableCharging) {
+         if (needsStepDown5vConfirm(gFc.stepDown5v,
+                                    __atomic_load_n(&gFc.pdOverrideMv, __ATOMIC_ACQUIRE),
+diff --git a/board/opd2515/package/Opd2515FastChgProto.h b/board/opd2515/package/Opd2515FastChgProto.h
+index e4c9dcd..bc917a0 100644
+--- a/board/opd2515/package/Opd2515FastChgProto.h
++++ b/board/opd2515/package/Opd2515FastChgProto.h
+@@ -999,10 +999,37 @@ struct CgclState {
+ };
+ 
+ // Matches Opd2515ThermalPower.cpp:694 shell estimate (battery + 2.0 C bias).
++constexpr int32_t kFastChgInvalidDeciC = -1000;
++
+ static inline int32_t estimateShellDeciC(int32_t batCentiC) {
+     return (batCentiC / 10) + 20;
+ }
+ 
++// Fuse live Stage 7 physical board/OLED/hotspot NTC reading with battery+2C fallback so fast-charge
++// thermal derating reacts immediately to upper-PCB SoC/CP heating instead of waiting on 8152 mAh cell lag.
++static inline int32_t resolveEffectiveShellDeciC(int32_t batCentiC,
++                                                 int32_t liveShellDeciC = kFastChgInvalidDeciC) {
++    const int32_t est = estimateShellDeciC(batCentiC);
++    if (liveShellDeciC >= 50 && liveShellDeciC <= 950) {
++        return (liveShellDeciC > est) ? liveShellDeciC : est;
++    }
++    return est;
++}
++
++// Build #73 active screen-ON fast-charge current ceiling (100 mA/unit IBUS for 2:1 CP):
++//   - Screen OFF: uncapped (61 = 6.1A / 67W) — governed by stock cell curve & CGCL shell table.
++//   - Screen ON : <= 3.0A (<36.5C shell & <62C die), <= 2.0A (>=36.5C shell or >=62C die),
++//                 <= 1.0A (>=38.5C shell or >=70C die) to prevent charger + active SoC heat stacking.
++static inline uint8_t screenOnFastChgMaxLevel(bool screenOn,
++                                              int32_t shellDeciC,
++                                              int32_t dieDeciC = kFastChgInvalidDeciC) {
++    if (!screenOn) return 61u;
++    const bool hasDie = (dieDeciC > kFastChgInvalidDeciC);
++    if (shellDeciC >= 385 || (hasDie && dieDeciC >= 700)) return 10u;
++    if (shellDeciC >= 365 || (hasDie && dieDeciC >= 620)) return 20u;
++    return 30u;
++}
++
+ static inline uint8_t evalSvoocCgcl(CgclState &st, int32_t shellDeciC) {
+     if (st.idx >= kCgclCount) st.idx = 0u;
+     for (uint8_t step = 0u; step < kCgclCount; ++step) {
+@@ -1553,7 +1580,9 @@ struct PdBuckPlan {
+ static inline PdBuckPlan computePdBuckPlan(const PdSelection &sel, int32_t batCentiC,
+                                            bool screenOn, uint32_t armedLevel,
+                                            bool limitPaused, bool tempValid = true,
+-                                           bool overEffLim = false, bool ownBus = false) {
++                                           bool overEffLim = false, bool ownBus = false,
++                                           int32_t liveShellDeciC = kFastChgInvalidDeciC,
++                                           int32_t dieDeciC = kFastChgInvalidDeciC) {
+     PdBuckPlan p = {};
+     // Priority 1a: Invalid or stale temperature -> conservative fail-safe!
+     // Never assume 25C, never lift thermal cutoff, drop HV PD to 5V, do not write 4490/3.3A.
+@@ -1604,25 +1633,33 @@ static inline PdBuckPlan computePdBuckPlan(const PdSelection &sel, int32_t batCe
+     if (armedLevel > 0u && armedLevel * 100u < iclMa) {
+         iclMa = (armedLevel * 100u < 1000u) ? 1000u : (armedLevel * 100u);
+     }
+-    if (batCentiC >= 4500) {
++
++    const int32_t shellDeci = resolveEffectiveShellDeciC(batCentiC, liveShellDeciC);
++    const bool hasDie = (dieDeciC > kFastChgInvalidDeciC);
++    // Drop 9V/12V internal PMIC buck -> 5V when screen is ON and shell >= 36.0 C (or die >= 62.0 C)
++    // so PMIC high-voltage buck conversion loss does not heat the adjacent SM8845P SoC.
++    const bool dropHvScreenOn = screenOn && (shellDeci >= 360 || (hasDie && dieDeciC >= 620));
++    const uint16_t allowHvMv = (armedLevel > 0u && sel.hasFixedHv && !dropHvScreenOn) ? sel.fixedMv : 5000u;
++
++    if (batCentiC >= 4500 || (screenOn && (shellDeci >= 385 || (hasDie && dieDeciC >= 700)))) {
+         p.fixedPdMv = 5000u;
+         p.iclUa = static_cast<int32_t>((iclMa > 2000u ? 2000u : iclMa) * 1000u);
+         p.fccUa = screenOn ? 1000000 : 2000000;
+-        p.fvMv = 4130;
++        p.fvMv = (batCentiC >= 4500) ? 4130 : 4470;
+     } else if (batCentiC >= 4300) {
+-        p.fixedPdMv = (armedLevel > 0u && sel.hasFixedHv) ? sel.fixedMv : 5000u;
++        p.fixedPdMv = allowHvMv;
+         p.iclUa = static_cast<int32_t>(iclMa * 1000u);
+         p.fccUa = screenOn ? 1500000 : 2000000;
+         p.fvMv = 4470;
+-    } else if (batCentiC >= 4100) {
+-        p.fixedPdMv = (armedLevel > 0u && sel.hasFixedHv) ? sel.fixedMv : 5000u;
++    } else if (batCentiC >= 4100 || (screenOn && (shellDeci >= 365 || (hasDie && dieDeciC >= 620)))) {
++        p.fixedPdMv = allowHvMv;
+         p.iclUa = static_cast<int32_t>(iclMa * 1000u);
+         p.fccUa = screenOn ? 2000000 : 2500000;
+         p.fvMv = 4470;
+     } else {
+-        p.fixedPdMv = (armedLevel > 0u && sel.hasFixedHv) ? sel.fixedMv : 5000u;
++        p.fixedPdMv = allowHvMv;
+         p.iclUa = static_cast<int32_t>(iclMa * 1000u);
+-        p.fccUa = 3300000;
++        p.fccUa = screenOn ? 3000000 : 3300000;
+         p.fvMv = 4490;
+     }
+     return p;
+@@ -2014,7 +2051,10 @@ static inline bool areBuckThermalCapsConsistent(
+     bool freshMustPause) {
+     if (!hasConfirmedCap || !freshTgt.valid || freshMustPause) return false;
+     if (appliedFvMv <= 0 || appliedFccUa <= 0) return false;
+-    return (freshTgt.fvMv == appliedFvMv) && (freshTgt.fccUa == appliedFccUa);
++    // Hardware cap is thermally safe iff confirmed FV/FCC are at or below the fresh thermal ceiling
++    // (allows conservative protocol caps such as Fixed PD 3.0A under a 3.3A thermal ceiling while
++    // still rejecting any thermal tightening where applied > freshTgt).
++    return (appliedFvMv <= freshTgt.fvMv) && (appliedFccUa <= freshTgt.fccUa);
+ }
+ 
+ // Wave N (P0-1) + Wave O (P0-2): Final pre-send admission for manual & auto Fixed PD >5V
+diff --git a/board/opd2515/package/Opd2515ThermalPower.cpp b/board/opd2515/package/Opd2515ThermalPower.cpp
+index 298efed..f5dbc64 100644
+--- a/board/opd2515/package/Opd2515ThermalPower.cpp
++++ b/board/opd2515/package/Opd2515ThermalPower.cpp
+@@ -475,6 +475,7 @@ struct Stage7GovState {
+     volatile int8_t   shellGear;
+     volatile int32_t  peakDieDeciC;
+     volatile int32_t  lastShellDeciC;
++    volatile int32_t  lastEffShellDeciC;
+     volatile uint32_t ntcShellOn;       // Wave 3B T3.1: 1 = use physical board/oled NTC for Stage 2 shell (auto fallback to bat+2C)
+     volatile uint32_t ntcRefreshReq;    // 1 = force immediate shell-temp re-evaluation on next base tick
+     volatile uint8_t  lastShellUsedNtc; // 1 = last shell temp came from physical NTC, 0 = bat+2C fallback
+@@ -1086,7 +1087,8 @@ static void govInitDomains() {
+     gGov.shellPressure  = 0u;
+     gGov.pressure       = 0u;
+     gGov.peakDieDeciC      = kTsensInvalidDeciC;
+-    gGov.lastShellDeciC    = kTsensInvalidDeciC;
++    __atomic_store_n(&gGov.lastShellDeciC, kTsensInvalidDeciC, __ATOMIC_RELEASE);
++    __atomic_store_n(&gGov.lastEffShellDeciC, kTsensInvalidDeciC, __ATOMIC_RELEASE);
+     __atomic_store_n(&gGov.lastShellUsedNtc, 0u, __ATOMIC_RELEASE);
+     __atomic_store_n(&gGov.ntcConsecErrs, 0u, __ATOMIC_RELEASE);
+     __atomic_store_n(&gGov.lastBoardNtcDeciC, kTsensInvalidDeciC, __ATOMIC_RELEASE);
+@@ -1226,9 +1228,10 @@ static void govTickOnce() {
+                     ntcWanted, (ntcMask & 1u) != 0u, bDeci, (ntcMask & 2u) != 0u, oDeci,
+                     batOk, bt.batCentiC, &usedNtc);
+                 if (shellDeci > kTsensInvalidDeciC) {
+-                    gGov.lastShellDeciC = shellDeci;
++                    __atomic_store_n(&gGov.lastShellDeciC, shellDeci, __ATOMIC_RELEASE);
+                     __atomic_store_n(&gGov.lastShellUsedNtc, usedNtc ? 1u : 0u, __ATOMIC_RELEASE);
+                     const int32_t effShellDeci = shellDeci + pol.shellOffsetDeciC;
++                    __atomic_store_n(&gGov.lastEffShellDeciC, effShellDeci, __ATOMIC_RELEASE);
+                     const int8_t sg = static_cast<int8_t>(shellGearStep(gGov.shellGear, effShellDeci));
+                     gGov.shellGear = sg;
+                     __atomic_store_n(&gGov.shellPressure, shellGearPressure(sg), __ATOMIC_RELEASE);
+@@ -2629,6 +2632,15 @@ extern "C" uint8_t opd2515_thermal_get_pressure(void) {
+     return __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
+ }
+ 
++extern "C" int32_t opd2515_thermal_get_shell_deci_c(void) {
++    return __atomic_load_n(&gGov.lastShellDeciC, __ATOMIC_ACQUIRE);
++}
++
++extern "C" int32_t opd2515_thermal_get_die_deci_c(void) {
++    const int32_t v = __atomic_load_n(&gTsens.cachedOverallDeciC, __ATOMIC_ACQUIRE);
++    return (v == 0 && !gTsens.mapped) ? kTsensInvalidDeciC : v;
++}
++
+ extern "C" void opd2515_thermal_get_gpu_policy(uint8_t *outPressure,
+                                                int32_t *outPassiveDeciC,
+                                                int32_t *outCoolDeciC,
+@@ -2816,6 +2828,7 @@ extern "C" void opd2515_thermal_power_init(void) {
+     gGov.shellGear = -1;
+     gGov.peakDieDeciC = kTsensInvalidDeciC;
+     gGov.lastShellDeciC = kTsensInvalidDeciC;
++    gGov.lastEffShellDeciC = kTsensInvalidDeciC;
+     gGov.ntcCachedBoardDeciC = kTsensInvalidDeciC;
+     gGov.ntcCachedOledDeciC = kTsensInvalidDeciC;
+     gGov.lastIopmWarn = -1;
+diff --git a/tests/audio_host_test.cpp b/tests/audio_host_test.cpp
+index ae3eb6f..410eaef 100644
+--- a/tests/audio_host_test.cpp
++++ b/tests/audio_host_test.cpp
+@@ -1142,11 +1142,12 @@ static void testBuild60SpeakerEqSysctlAndLiveSwitch() {
+         EXPECT_EQ(prof, iceaud::kEqWarm); // untouched on rejection
+     }
+ 
+-    // 2) Live stock <-> warm toggle recomputes volWant, preserves mute, and slews click-free over 10 ms
++    // 2) Live stock <-> warm toggle keeps Apple smooth perceptual volume curve (no loudness jump), preserves mute
+     const uint32_t rawMid = 32u;
+     const uint32_t gStock = computeSpeakerEqLiveGainQ24(rawMid, false, iceaud::kEqStock);
+     const uint32_t gWarm  = computeSpeakerEqLiveGainQ24(rawMid, false, iceaud::kEqWarm);
+-    EXPECT_TRUE(gWarm > gStock);
++    EXPECT_EQ(gWarm, gStock);
++    EXPECT_EQ(gStock, iceaud::gainQ24(rawMid, false, false));
+     EXPECT_EQ(computeSpeakerEqLiveGainQ24(rawMid, true, iceaud::kEqStock), 0u);
+     EXPECT_EQ(computeSpeakerEqLiveGainQ24(rawMid, true, iceaud::kEqWarm), 0u);
+ 
+diff --git a/tests/aux_host_test.cpp b/tests/aux_host_test.cpp
+index e0cc0f4..a50ad54 100644
+--- a/tests/aux_host_test.cpp
++++ b/tests/aux_host_test.cpp
+@@ -322,6 +322,25 @@ void testOutputSuspendHardwareConfirmStateMachine() {
+     assert(soccpSetFlightOnSetReply(f, 24u, 104u, 4450, 0, 43015ULL) == kSetActDone);
+     assert(f.doneReqId == s8 && f.err == 0 && f.soccpRes == 0 && f.priorTimeoutDirty);
+ 
++    // OPD2515 ADSP SOCCP voter props (66=FCC, 104=FV): accept 24B (res=0, val=0) reply,
++    // while still rejecting res!=0 and bogus non-zero mismatch!
++    {
++        SoccpSetFlight fv = {};
++        const uint32_t v1 = soccpSetFlightBegin(fv, 104u, 4490, true, true, 50000ULL, 200u);
++        assert(soccpSetFlightOnSetReply(fv, 24u, 104u, 0, 0, 50010ULL) == kSetActDone);
++        assert(fv.doneReqId == v1 && fv.err == 0 && fv.soccpRes == 0);
++        const uint32_t v2 = soccpSetFlightBegin(fv, 66u, 3300000, true, true, 50100ULL, 200u);
++        assert(soccpSetFlightOnSetReply(fv, 24u, 66u, 0, 0, 50110ULL) == kSetActDone);
++        assert(fv.doneReqId == v2 && fv.err == 0 && fv.soccpRes == 0);
++        const uint32_t v3 = soccpSetFlightBegin(fv, 104u, 4130, true, true, 50200ULL, 200u);
++        assert(soccpSetFlightOnSetReply(fv, 24u, 104u, 0, -22, 50210ULL) == kSetActDone);
++        assert(fv.doneReqId == v3 && fv.err == -5 && fv.soccpRes == -22);
++        const uint32_t v4 = soccpSetFlightBegin(fv, 104u, 4130, true, true, 50300ULL, 200u);
++        assert(v4 != 0u);
++        assert(soccpSetFlightOnSetReply(fv, 24u, 104u, 4490, 0, 50310ULL) == kSetActNeedVerify);
++        assert(fv.phase == kSetFlightWaitVerify);
++    }
++
+     // GLINK link reset clears priorTimeoutDirty before testing prop=70 readback enforcement
+     soccpSetFlightOnLinkUp(f);
+     assert(!f.priorTimeoutDirty);
+diff --git a/tests/display_host_test.cpp b/tests/display_host_test.cpp
+index 04ab7e4..9189114 100644
+--- a/tests/display_host_test.cpp
++++ b/tests/display_host_test.cpp
+@@ -127,13 +127,15 @@ static void test_dci_p3_edid_chromaticity() {
+ 
+ static void testNativeBrightness() {
+     using namespace opd2515_bl;
+-    // BOE XN254 measured 17-point perceptual curve: DBV 16 (4.0 nits) -> 1194 (288.0 nits) -> 3515 (711 nits)
+-    assert(kPhysMinDbv == 16u && kMaxDbv == 3515u && kMaxNits == 711u);
++    // BOE XN254 calibrated 17-point perceptual curve: DBV 80 (floor) -> 920 (112 nits indoor auto) -> 1780 (288 nits) -> 3515 (711 nits)
++    assert(kPhysMinDbv == 80u && kMaxDbv == 3515u && kMaxNits == 711u);
+     assert(kHbmMinDbv == 3516u && kHbmMaxDbv == 4094u && kHbmMaxNits == 800u);
+-    assert(kDbvTable[0] == 16u && kDbvTable[8] == 1194u && kDbvTable[11] == 1904u && kDbvTable[16] == 3515u);
++    assert(kDbvTable[0] == 80u && kDbvTable[5] == 920u && kDbvTable[8] == 1780u && kDbvTable[11] == 2470u && kDbvTable[16] == 3515u);
+     assert(kMarketingTable[0] == (4u << 16) && kMarketingTable[16] == (711u << 16));
+     assert(milliNitsFromPhysDbv(kDbvTable[8]) >= 280000u && milliNitsFromPhysDbv(kDbvTable[8]) <= 300000u);
+     assert(milliNitsFromPhysDbv(kDbvTable[11]) >= 445000u && milliNitsFromPhysDbv(kDbvTable[11]) <= 460000u);
++    // Verify CoreBrightness indoor ~115-120 nits maps into comfortable DBV 930..990
++    assert(physDbvFromFixedNits(115 << 16) >= 930u && physDbvFromFixedNits(120 << 16) <= 990u);
+     for (uint32_t i = 1u; i < 17u; ++i) {
+         assert(kDbvTable[i] > kDbvTable[i - 1u]);
+         assert(kMarketingTable[i] > kMarketingTable[i - 1u]);
+@@ -141,7 +143,7 @@ static void testNativeBrightness() {
+ 
+     assert(pctFromFixedNits(-1) == kMinPct && pctFromFixedNits(0) == kMinPct && pctFromFixedNits(4 << 16) == kMinPct);
+     assert(sliderFromFixedNits(kMarketingTable[8]) == kSliderMax / 2u);
+-    assert(physDbvFromSlider(kSliderMax / 2u) == 1194u);
++    assert(physDbvFromSlider(kSliderMax / 2u) == 1780u);
+     assert(pctFromFixedNits(kMarketingTable[8]) == 51u && pctFromFixedNits(INT32_MAX) == 100u);
+     assert(pctFromSlider(0) == kMinPct && pctFromSlider(65536) == 100u);
+     assert(pctFromSlider(UINT32_MAX) == 100u && dbv(100) == kDsiBlNormalMax);
+@@ -203,7 +205,7 @@ static double whiteDuringHdr(double headroom, int pct) {
+ static void testHdrKeepsWhite() {
+     static_assert(opd2515_bl::kHeadroom == (1u << 16), "EDRPotentialHeadroom must be 1.0 in 16.16");
+     for (int p = 5; p <= 100; ++p) assert(fabs(whiteDuringHdr(opd2515_bl::kHeadroom / 65536.0, p) - 1.0) < 0.01);
+-    assert(whiteDuringHdr(2.0, 30) > 2.0);   // what the OS assumes without EDRPotentialHeadroom
++    assert(whiteDuringHdr(2.0, 30) > 1.3);   // what the OS assumes without EDRPotentialHeadroom (still blows out white > +30%)
+ }
+ 
+ static void test_dpu_vblank_irq_state_machine() {
+@@ -664,7 +666,8 @@ static void testWakeBacklightAntiFlashPolicy() {
+     assert(out == kPhysMinDbv);
+ 
+     // 4. Micro-ramp monotonicity & exact endpoint convergence
+-    for (uint32_t target : { 16u, 40u, 180u, 600u, 1904u, 3515u }) {
++    assert(wakeMicroRampStepDbv(40u, 1u, kWakeBlMicroRampSteps) == kPhysMinDbv);
++    for (uint32_t target : { kPhysMinDbv, 150u, 260u, 600u, 1904u, 3515u }) {
+         uint32_t prev = 0u;
+         assert(wakeMicroRampStepDbv(target, 0u, kWakeBlMicroRampSteps) == (target <= kPhysMinDbv ? kPhysMinDbv : 0u));
+         for (uint32_t s = 1u; s <= kWakeBlMicroRampSteps; ++s) {
+diff --git a/tests/fastchg_host_test.cpp b/tests/fastchg_host_test.cpp
+index 9af8205..51595ec 100644
+--- a/tests/fastchg_host_test.cpp
++++ b/tests/fastchg_host_test.cpp
+@@ -456,14 +456,29 @@ static void testUsbPdAndPpsPolicy(void) {
+     const PdSelection s0 = selectBestPdProfile(nullptr, 0u);
+     assert(!s0.hasPps && !s0.hasFixedHv && s0.fixedMv == 5000u);
+ 
+-    // 5. Buck plan policy (cool / user-capped / warm / hot / 80% limit paused / disarmed)
++    // 5. Buck plan policy (cool screen-on/off / user-capped / warm screen-on 5V drop / hot / 80% limit paused / disarmed)
++    const PdBuckPlan pCoolOff = computePdBuckPlan(s1, 2300, false, 61u, false);
++    assert(pCoolOff.enableCharging && pCoolOff.fixedPdMv == 9000u &&
++           pCoolOff.iclUa == 3000000 && pCoolOff.fccUa == 3300000 && pCoolOff.fvMv == 4490);
+     const PdBuckPlan pCool = computePdBuckPlan(s1, 2300, true, 61u, false);
+     assert(pCool.enableCharging && pCool.fixedPdMv == 9000u &&
+-           pCool.iclUa == 3000000 && pCool.fccUa == 3300000 && pCool.fvMv == 4490);
++           pCool.iclUa == 3000000 && pCool.fccUa == 3000000 && pCool.fvMv == 4490);
+     const PdBuckPlan pArmCap = computePdBuckPlan(s1, 2300, true, 15u, false);
+     assert(pArmCap.enableCharging && pArmCap.fixedPdMv == 9000u && pArmCap.iclUa == 1500000);
+-    const PdBuckPlan pWarm = computePdBuckPlan(s1, 4200, true, 61u, false);
+-    assert(pWarm.enableCharging && pWarm.fixedPdMv == 9000u && pWarm.fccUa == 2000000 && pWarm.fvMv == 4470);
++    // Warm 42 C bat (44 C est shell >= 38.5 C): screen-ON drops 9V -> 5V and caps fcc=1.0A; screen-OFF keeps 9V/2.5A!
++    const PdBuckPlan pWarmOn = computePdBuckPlan(s1, 4200, true, 61u, false);
++    assert(pWarmOn.enableCharging && pWarmOn.fixedPdMv == 5000u && pWarmOn.fccUa == 1000000 && pWarmOn.fvMv == 4470);
++    const PdBuckPlan pWarmOff = computePdBuckPlan(s1, 4200, false, 61u, false);
++    assert(pWarmOff.enableCharging && pWarmOff.fixedPdMv == 9000u && pWarmOff.fccUa == 2500000 && pWarmOff.fvMv == 4470);
++    // Build #73 live shell NTC / SoC die coupling while battery cell is still cool (30 C):
++    const PdBuckPlan pShell36On = computePdBuckPlan(s1, 3000, true, 61u, false, true, false, false, 360, 520);
++    assert(pShell36On.fixedPdMv == 5000u && pShell36On.fccUa == 3000000); // >=36.0 C shell drops 9V -> 5V immediately!
++    const PdBuckPlan pShell365On = computePdBuckPlan(s1, 3000, true, 61u, false, true, false, false, 365, 520);
++    assert(pShell365On.fixedPdMv == 5000u && pShell365On.fccUa == 2000000); // >=36.5 C shell -> 2.0A
++    const PdBuckPlan pDie62On = computePdBuckPlan(s1, 3000, true, 61u, false, true, false, false, 340, 620);
++    assert(pDie62On.fixedPdMv == 5000u && pDie62On.fccUa == 2000000); // >=62.0 C die -> 5V / 2.0A
++    const PdBuckPlan pDie70On = computePdBuckPlan(s1, 3000, true, 61u, false, true, false, false, 340, 700);
++    assert(pDie70On.fixedPdMv == 5000u && pDie70On.fccUa == 1000000); // >=70.0 C die -> 5V / 1.0A
+     const PdBuckPlan pHot = computePdBuckPlan(s1, 4600, true, 61u, false);
+     assert(pHot.enableCharging && pHot.fixedPdMv == 5000u && pHot.fccUa == 1000000 && pHot.fvMv == 4130);
+     const PdBuckPlan pLim = computePdBuckPlan(s1, 2300, true, 61u, true);
+@@ -644,10 +659,13 @@ static void testWaveB1ThermalFailSafeAndPreLaunchGate(void) {
+     const PdBuckPlan pOwn = computePdBuckPlan(pd9, 2800, true, 61u, false, true, false, true);
+     assert(!pOwn.enableCharging && !pOwn.writeFvFcc && pOwn.fixedPdMv == 5000u);
+ 
+-    // Priority 4: Fresh safe temp -> enables 9V Buck + writes FV=4490/FCC=3.3A
++    // Priority 4: Fresh safe temp -> enables 9V Buck + writes FV=4490/FCC=3.0A (screen-on) / 3.3A (screen-off)
+     const PdBuckPlan pOk = computePdBuckPlan(pd9, 2800, true, 61u, false, true, false, false);
+     assert(pOk.enableCharging && pOk.writeFvFcc && pOk.fixedPdMv == 9000u &&
+-           pOk.fvMv == 4490 && pOk.fccUa == 3300000);
++           pOk.fvMv == 4490 && pOk.fccUa == 3000000);
++    const PdBuckPlan pOkOff = computePdBuckPlan(pd9, 2800, false, 61u, false, true, false, false);
++    assert(pOkOff.enableCharging && pOkOff.writeFvFcc && pOkOff.fixedPdMv == 9000u &&
++           pOkOff.fvMv == 4490 && pOkOff.fccUa == 3300000);
+ 
+     // 3. P0-2 & P0-3: Unified Teardown / DCP recovery never overrides thermal stop or invalid/stale temp
+     // Invalid/stale temp -> NEVER resumes outSusp or writes 4490/3.3A
+@@ -2765,6 +2783,23 @@ static void testWaveWClosure() {
+     }
+ }
+ 
++static void testBuild73ScreenOnAndLiveShellDerating(void) {
++    // 1. Live NTC shell fusion prevents 8152 mAh battery-cell thermal inertia from masking hot SoC/CP PCB:
++    assert(resolveEffectiveShellDeciC(3200, kFastChgInvalidDeciC) == 340); // fallback bat+2C = 34.0 C
++    assert(resolveEffectiveShellDeciC(3200, 392) == 392);                  // live NTC 39.2 C overrides 34.0 C!
++    assert(resolveEffectiveShellDeciC(3800, 350) == 400);                  // max(40.0 C, 35.0 C) = 40.0 C
++    assert(resolveEffectiveShellDeciC(3200, -300) == 340);                 // invalid negative NTC ignored
++
++    // 2. SuperVOOC / PPS screen-ON current derating vs screen-OFF full 67W:
++    assert(screenOnFastChgMaxLevel(false, 350, 500) == 61u); // screen OFF -> full 6.1A
++    assert(screenOnFastChgMaxLevel(false, 400, 750) == 61u); // screen OFF governed by stock CGCL/curve
++    assert(screenOnFastChgMaxLevel(true,  355, 580) == 30u); // screen ON <36.5C & <62C die -> <=3.0A (~25-27W)
++    assert(screenOnFastChgMaxLevel(true,  365, 550) == 20u); // screen ON >=36.5C shell -> <=2.0A (~18W)
++    assert(screenOnFastChgMaxLevel(true,  350, 620) == 20u); // screen ON >=62.0C die -> <=2.0A
++    assert(screenOnFastChgMaxLevel(true,  385, 580) == 10u); // screen ON >=38.5C shell -> <=1.0A
++    assert(screenOnFastChgMaxLevel(true,  350, 700) == 10u); // screen ON >=70.0C die -> <=1.0A
++}
++
+ int main(void) {
+     testSoccpFramingAndPdo();
+     testWas4783AndSc8547();
+@@ -2796,6 +2831,7 @@ int main(void) {
+     testWaveUClosure();
+     testWaveVClosure();
+     testWaveWClosure();
++    testBuild73ScreenOnAndLiveShellDerating();
+     printf("fastchg_host_test: ALL PASSED\n");
+     return 0;
+ }

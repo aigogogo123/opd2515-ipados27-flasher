@@ -1,0 +1,64 @@
+diff --git a/board/opd2515/package/Opd2515SmcBridge.cpp b/board/opd2515/package/Opd2515SmcBridge.cpp
+index e73a64e..e2a3998 100644
+--- a/board/opd2515/package/Opd2515SmcBridge.cpp
++++ b/board/opd2515/package/Opd2515SmcBridge.cpp
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-// OPPO Pad Mini (OPD2515 / SM8845P): Lightweight AppleSMC IOService + AppleSMCUserClient bridge.
++// OPPO Pad Mini (OPD2515 / SM8845P): Lightweight AppleSMC IOService + AppleSMCClient bridge.
+ //
+ // Exposes ONLY the 'CHLS' (Charge Limit SOC) SMC key over AppleSMC UserClient (type=1, selectors 0/1/2)
+ // so iPadOS 27 powerd native 80% Charge Limit / Optimized Battery Charging writes directly into
+@@ -64,14 +64,14 @@ OSDefineMetaClassAndStructors(AppleSMC, IOService)
+ bool AppleSMC::start(IOService *provider) {
+     if (!IOService::start(provider)) return false;
+     setName("AppleSMC");
+-    setProperty("IOUserClientClass", "AppleSMCUserClient");
++    setProperty("IOUserClientClass", "AppleSMCClient");
+     setProperty("smc-version", "2.0");
+     registerService();
+     return true;
+ }
+ 
+-class AppleSMCUserClient : public IOUserClient {
+-    OSDeclareDefaultStructors(AppleSMCUserClient)
++class AppleSMCClient : public IOUserClient {
++    OSDeclareDefaultStructors(AppleSMCClient)
+ 
+     static IOReturn handleYpcCall(IOExternalMethodArguments *args) {
+         if (!args || !args->structureInput || !args->structureOutput) {
+@@ -122,9 +122,9 @@ public:
+                             IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) override;
+ };
+ 
+-OSDefineMetaClassAndStructors(AppleSMCUserClient, IOUserClient)
++OSDefineMetaClassAndStructors(AppleSMCClient, IOUserClient)
+ 
+-bool AppleSMCUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type) {
++bool AppleSMCClient::initWithTask(task_t owningTask, void *securityID, UInt32 type) {
+     if (type != 0u && type != 1u) return false;
+     if (!clientAuthorizedForSmc(owningTask, securityID)) return false;
+     if (!IOUserClient::initWithTask(owningTask, securityID, type)) return false;
+@@ -132,18 +132,18 @@ bool AppleSMCUserClient::initWithTask(task_t owningTask, void *securityID, UInt3
+     return true;
+ }
+ 
+-bool AppleSMCUserClient::start(IOService *provider) {
++bool AppleSMCClient::start(IOService *provider) {
+     if (OSDynamicCast(AppleSMC, provider) == nullptr) return false;
+     return IOUserClient::start(provider);
+ }
+ 
+-IOReturn AppleSMCUserClient::clientClose(void) {
++IOReturn AppleSMCClient::clientClose(void) {
+     if (getProvider() != nullptr) terminate();
+     return kIOReturnSuccess;
+ }
+ 
+-IOReturn AppleSMCUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+-                                            IOExternalMethodDispatch *, OSObject *, void *) {
++IOReturn AppleSMCClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++                                        IOExternalMethodDispatch *, OSObject *, void *) {
+     switch (selector) {
+     case kSmcSelOpen:
+     case kSmcSelClose:

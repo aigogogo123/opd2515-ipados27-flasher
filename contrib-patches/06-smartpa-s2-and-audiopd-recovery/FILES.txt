@@ -1,0 +1,21 @@
+基线：patches/build72/（opd2515-release）
+新增行	删除行	相对路径
+144	45	board/opd2515/package/Opd2515AudioDevice.cpp
+34	1	board/opd2515/package/Opd2515AudioVolume.h
+41	0	board/opd2515/package/Opd2515HwMon.cpp
+13	9	board/opd2515/package/Opd2515OrientProto.h
+1628	50	board/opd2515/package/Opd2515Rproc.cpp
+14	0	board/opd2515/package/Opd2515Rproc.h
+178	0	board/opd2515/package/Opd2515RprocProto.h
+916	44	board/opd2515/package/Opd2515Sensors.cpp
+40	0	board/opd2515/package/Opd2515Sensors.h
+871	0	board/opd2515/package/Opd2515Tfa9866Cnt.h
+87	32	board/opd2515/package/qcom/QcomGlink.c
+3	2	board/opd2515/package/qcom/QcomGlink.h
+6	0	board/opd2515/package/qcom/QcomScm.h
+279	6	board/opd2515/package/qcom/ShengAudioReach.c
+37	0	board/opd2515/package/qcom/ShengAudioReach.h
+112	0	tests/audio_host_test.cpp
+798	0	tests/tfa9866_cnt_host_test.cpp
+
+共 17 个文件，新增 5201 行，删除 189 行，补丁共 6500 行。

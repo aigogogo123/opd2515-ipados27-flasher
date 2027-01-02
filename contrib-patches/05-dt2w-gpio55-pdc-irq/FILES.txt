@@ -1,0 +1,7 @@
+基线：patches/build72/（opd2515-release）
+新增行	删除行	相对路径
+20	11	board/opd2515/package/Opd2515TouchProbe.cpp
+35	5	board/opd2515/package/Opd2515TouchProto.h
+136	1	tests/touch_host_test.cpp
+
+共 3 个文件，新增 191 行，删除 17 行，补丁共 343 行。

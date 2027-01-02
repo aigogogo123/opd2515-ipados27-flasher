@@ -1,0 +1,6 @@
+基线：opd2515-release（纯新增 2 文件）
+新增行	删除行	相对路径
+870	0	board/opd2515/tools/esp-flash/esp_block_sync.c
+755	0	scripts/flash_esp_ipados.py
+
+共 2 个文件，新增 1625 行，删除 0 行，补丁共 1637 行。
