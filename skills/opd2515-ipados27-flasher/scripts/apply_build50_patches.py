@@ -22,8 +22,8 @@ Exit codes:
   0: Success.
   1: Runtime / git subprocess failure.
   2: Invalid CLI arguments or missing manifest/patch files.
-  3: Safety/integrity gate refusal (SHA-256 mismatch, binary patch, wrong base commit,
-     or `git apply --check` failure).
+  3: Invalid manifest JSON/schema or safety/integrity refusal (SHA-256 mismatch, binary patch,
+     wrong base commit, or `git apply --check` failure).
 """
 from __future__ import annotations
 
@@ -74,15 +74,13 @@ def run_git(
 
 def load_manifest(manifest_path: Path) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     errors: List[str] = []
-    if not manifest_path.is_file():
-        return None, [f"Manifest not found: {manifest_path}"]
     try:
         doc = json.loads(manifest_path.read_text(encoding="utf-8"))
     except Exception as exc:
         return None, [f"Invalid JSON in manifest {manifest_path}: {exc}"]
     if not isinstance(doc, dict):
         return None, ["Manifest root must be a JSON object"]
-    if doc.get("schema_version") != 1:
+    if type(doc.get("schema_version")) is not int or doc["schema_version"] != 1:
         errors.append(f"Unsupported manifest schema_version: {doc.get('schema_version')!r}")
     patches = doc.get("patches")
     if not isinstance(patches, list) or not patches:
@@ -104,12 +102,17 @@ def load_manifest(manifest_path: Path) -> Tuple[Optional[Dict[str, Any]], List[s
         for key in required_keys:
             if key not in entry:
                 errors.append(f"Manifest patches[{idx}] missing key {key!r}")
-        sha = str(entry.get("sha256", "")).lower()
-        if not SHA256_RE.match(sha):
-            errors.append(f"Manifest patches[{idx}] invalid sha256: {sha!r}")
-        commit = str(entry.get("base_commit", "")).lower()
-        if not COMMIT_RE.match(commit):
-            errors.append(f"Manifest patches[{idx}] invalid 40-char base_commit: {commit!r}")
+                continue
+            value = entry[key]
+            if key == "bytes":
+                if type(value) is not int or value < 0:  # Exclude JSON booleans.
+                    errors.append(f"Manifest patches[{idx}] 'bytes' must be a non-negative integer")
+            elif not isinstance(value, str):
+                errors.append(f"Manifest patches[{idx}] {key!r} must be a string")
+            elif key == "sha256" and not SHA256_RE.fullmatch(value.lower()):
+                errors.append(f"Manifest patches[{idx}] invalid sha256: {value!r}")
+            elif key == "base_commit" and not COMMIT_RE.fullmatch(value.lower()):
+                errors.append(f"Manifest patches[{idx}] invalid 40-char base_commit: {value!r}")
     if errors:
         return None, errors
     return doc, []
@@ -117,7 +120,8 @@ def load_manifest(manifest_path: Path) -> Tuple[Optional[Dict[str, Any]], List[s
 
 def verify_patches(
     manifest_path: Path, doc: Dict[str, Any]
-) -> Tuple[bool, List[Dict[str, Any]], List[str]]:
+) -> Tuple[int, List[Dict[str, Any]], List[str]]:
+    missing_patch = False
     patch_dir = manifest_path.parent
     results: List[Dict[str, Any]] = []
     errors: List[str] = []
@@ -127,7 +131,7 @@ def verify_patches(
         pname = str(entry["patch"])
         pfile = patch_dir / pname
         expected_sha = str(entry["sha256"]).lower()
-        expected_bytes = int(entry["bytes"])
+        expected_bytes = entry["bytes"]
         rec: Dict[str, Any] = {
             "id": pid,
             "patch": pname,
@@ -139,6 +143,7 @@ def verify_patches(
             "verified": False,
         }
         if not pfile.is_file():
+            missing_patch = True
             errors.append(f"[{pid}] Patch file missing: {pfile}")
             results.append(rec)
             continue
@@ -175,7 +180,9 @@ def verify_patches(
         rec["verified"] = ok
         results.append(rec)
 
-    return len(errors) == 0, results, errors
+    if missing_patch:
+        return EXIT_USAGE, results, errors
+    return (EXIT_SAFETY if errors else EXIT_OK), results, errors
 
 
 def resolve_target_dir(workspace: Path, target_relpath: str) -> Path:
@@ -453,20 +460,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         "errors": [],
     }
 
+    if not manifest_path.is_file():
+        payload["errors"] = [f"Manifest not found: {manifest_path}"]
+        emit(payload, args.json)
+        return EXIT_USAGE
+
     doc, load_errs = load_manifest(manifest_path)
     if doc is None:
         payload["errors"] = load_errs
         emit(payload, args.json)
-        return EXIT_USAGE if any("not found" in e for e in load_errs) else EXIT_SAFETY
+        return EXIT_SAFETY
 
     payload["build_id"] = doc.get("build_id")
 
-    v_ok, results, v_errs = verify_patches(manifest_path, doc)
+    verify_rc, results, v_errs = verify_patches(manifest_path, doc)
     payload["patches"] = results
-    if not v_ok:
+    if verify_rc != EXIT_OK:
         payload["errors"] = v_errs
         emit(payload, args.json)
-        return EXIT_SAFETY
+        return verify_rc
 
     if args.verify_only:
         payload["ok"] = True
